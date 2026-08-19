@@ -1,0 +1,10 @@
+node_modules/
+Backend/uploads/*
+!Backend/uploads/.gitkeep
+Frontend/dist/
+.env
+*.log
+
+# Live Google service-account private key — never commit this, even locally.
+# See README.md's own note flagging this as a plaintext-secret issue.
+skypro.json
