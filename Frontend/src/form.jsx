@@ -133,6 +133,23 @@ export default function ConversionRecencyForm() {
  const [recaptchaToken, setRecaptchaToken] = useState(null);
   const [showThankYouPopup, setShowThankYouPopup] = useState(false);
   const formRef = useRef(null);
+  // A1: every file input registers itself here under its own field name, so a
+  // validation failure can scroll to the field that actually failed. The old
+  // approach queried for the first ".border-red-400/.text-red-600/.bg-red-50"
+  // in the document, which is whichever element happens to come first in DOM
+  // order — not necessarily the offending one.
+  const fileFieldRefs = useRef({});
+  // A1: non-file targets that custom validation can name.
+  const disclaimerRef = useRef(null);
+  const declarationRef = useRef(null);
+  const recaptchaRef = useRef(null);
+  // A3: the status banner at the top of the form.
+  const statusRef = useRef(null);
+
+  const registerFileField = (field) => (el) => {
+    if (el) fileFieldRefs.current[field] = el;
+    else delete fileFieldRefs.current[field];
+  };
 
   const saveToLocalStorage = () => {
     try {
@@ -858,20 +875,49 @@ export default function ConversionRecencyForm() {
   };
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const scrollToError = () => {
+  // Both helpers defer a tick: they are called immediately after setStatus(),
+  // and the status banner mounting at the top of the form shifts everything
+  // below it. Scrolling before that reflow lands on the wrong offset.
+  const SCROLL_DEFER_MS = 50;
+
+  // A3: bring the status banner into view. Called only for submit-level state
+  // changes — never from per-file upload progress, which ticks several times a
+  // second and would yank the page while the student is typing.
+  const scrollToStatus = () => {
     setTimeout(() => {
-      const errorElement = document.querySelector(
-        ".border-red-400, .text-red-600, .bg-red-50",
-      );
-      if (errorElement) {
-        const section = errorElement.closest("section");
-        if (section) {
-          section.scrollIntoView({ behavior: "smooth", block: "center" });
-        } else {
-          errorElement.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
-      }
-    }, 100);
+      statusRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, SCROLL_DEFER_MS);
+  };
+
+  // A1: resolve a field name to its actual element. Returns false when the
+  // field is not currently rendered (conditional sections), so the caller can
+  // try the next candidate.
+  const resolveField = (field) => {
+    if (field === "disclaimer") return disclaimerRef.current;
+    if (field === "declaration") return declarationRef.current;
+    if (field === "recaptcha") return recaptchaRef.current;
+    return fileFieldRefs.current[field] || null;
+  };
+
+  const scrollToField = (field) => {
+    const el = resolveField(field);
+    if (!el) return false;
+    setTimeout(() => {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      // preventScroll: focus() would otherwise jump instantly and cancel the
+      // smooth scroll we just started.
+      el.focus({ preventScroll: true });
+    }, SCROLL_DEFER_MS);
+    return true;
+  };
+
+  // Scroll to the FIRST offending field. Falls back to the status banner when
+  // none of the named fields is on screen — the message still names them all.
+  const scrollToFirstField = (fields) => {
+    for (const field of fields) {
+      if (scrollToField(field)) return;
+    }
+    scrollToStatus();
   };
 
   const handleSubmit = async (e) => {
@@ -879,14 +925,19 @@ export default function ConversionRecencyForm() {
 
     if (!disclaimerAccepted || !declarationAccepted) {
       setStatus("❌ Please accept both disclaimer and declaration");
-      scrollToError();
+      scrollToFirstField(
+        [
+          !disclaimerAccepted && "disclaimer",
+          !declarationAccepted && "declaration",
+        ].filter(Boolean),
+      );
       return;
     }
 
     // reCAPTCHA disabled for local/dev
     if (!recaptchaToken) {
       setStatus("❌ Please complete reCAPTCHA");
-      scrollToError();
+      scrollToFirstField(["recaptcha"]);
       return;
     }
 
@@ -948,7 +999,7 @@ export default function ConversionRecencyForm() {
           .map(([field]) => fieldLabel(field))
           .join(", ")}`,
       );
-      scrollToError();
+      scrollToFirstField(pendingUploads.map(([field]) => field));
       return;
     }
 
@@ -964,12 +1015,15 @@ export default function ConversionRecencyForm() {
           .map((field) => fieldLabel(field))
           .join(", ")}`,
       );
-      scrollToError();
+      scrollToFirstField(notUploaded);
       return;
     }
 
     setLoading(true);
     setStatus("📤 Validating your submission...");
+    // A3: submit-level state change — the student needs to see that the form
+    // is now working, especially after a long scroll down to the submit button.
+    scrollToStatus();
 
     try {
       const formWithFormattedDates = { ...form };
@@ -1040,6 +1094,7 @@ export default function ConversionRecencyForm() {
           dgcaExamDetails: formattedExamDetails,
         },
         files: uploadedFiles,
+        recaptchaToken,
       };
 
       // ✅ STEP 1: Submit and wait for backend validation
@@ -1119,6 +1174,7 @@ export default function ConversionRecencyForm() {
       if (terminalStatus === "completed") {
         // ✅ STEP 4: Show success — the only path that reaches this message
         setStatus("✅ Application submitted successfully!");
+        scrollToStatus();
         await delay(2000);
 
         setShowThankYouPopup(true);
@@ -1172,7 +1228,7 @@ export default function ConversionRecencyForm() {
           "❌ Could not confirm your submission. Contact support before resubmitting.",
         );
       }
-      scrollToError();
+      scrollToStatus();
     } catch (err) {
       console.error("Submission error:", err);
 
@@ -1213,7 +1269,7 @@ export default function ConversionRecencyForm() {
             .map((field) => fieldLabel(field))
             .join(", ")}. Please re-select them and submit again.`,
         );
-        scrollToError();
+        scrollToFirstField(expiredFields);
         return;
       }
 
@@ -1231,7 +1287,7 @@ export default function ConversionRecencyForm() {
       }
 
       setStatus(`❌ ${errorMessage}`);
-      scrollToError();
+      scrollToStatus();
     } finally {
       setLoading(false);
     }
@@ -1251,6 +1307,7 @@ export default function ConversionRecencyForm() {
         >
           {status && (
             <div
+              ref={statusRef}
               className={`mb-8 p-4 rounded-2xl text-center font-medium text-lg ${
                 status.includes("successfully")
                   ? "bg-green-100 text-green-800 border-2 border-green-200"
@@ -1260,6 +1317,27 @@ export default function ConversionRecencyForm() {
               {status}
             </div>
           )}
+
+          {/* A2: one switch that makes the whole form body read-only while a
+              submission is in flight. Every input, radio, checkbox, textarea,
+              file picker, the sortie table's Add/Delete buttons and the DGCA
+              exam checkboxes inherit :disabled from this fieldset, so nothing
+              gets missed the way per-input flags do.
+
+              Tailwind's preflight already zeroes fieldset margin/padding/
+              border; min-w-0 additionally cancels the UA's
+              min-inline-size: min-content, which would otherwise stop the
+              inner grids from shrinking below their content width.
+
+              The status banner above and the submit button below are
+              deliberately outside: the banner must stay at full contrast, and
+              the button keeps its own disabled logic. */}
+          <fieldset
+            disabled={loading}
+            className={`min-w-0 border-0 p-0 m-0 transition-opacity duration-200 ${
+              loading ? "opacity-60" : "opacity-100"
+            }`}
+          >
 
           {/* 1. Personal Details */}
           <section className="mb-12">
@@ -1417,6 +1495,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="passportPhoto"
+                  ref={registerFileField("passportPhoto")}
                   accept="image/jpeg, image/jpg"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.passportPhoto
@@ -1569,6 +1648,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="foreignLicense"
+                  ref={registerFileField("foreignLicense")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.foreignLicense
@@ -2093,6 +2173,7 @@ export default function ConversionRecencyForm() {
                         <input
                           type="file"
                           name="ca40IR"
+                          ref={registerFileField("ca40IR")}
                           accept="application/pdf"
                           className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                             fileErrors.ca40IR
@@ -2194,6 +2275,7 @@ export default function ConversionRecencyForm() {
                               <input
                                 type="file"
                                 name="signalReceptionTest"
+                                ref={registerFileField("signalReceptionTest")}
                                 accept="application/pdf"
                                 className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                                   fileErrors.signalReceptionTest
@@ -2288,6 +2370,7 @@ export default function ConversionRecencyForm() {
                   <input
                     type="file"
                     name="c172CheckrideStatement"
+                    ref={registerFileField("c172CheckrideStatement")}
                     accept="application/pdf"
                     className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                       fileErrors.c172CheckrideStatement
@@ -2371,6 +2454,7 @@ export default function ConversionRecencyForm() {
                     <input
                       type="file"
                       name="c172FlightReview"
+                      ref={registerFileField("c172FlightReview")}
                       accept="application/pdf"
                       className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                         fileErrors.c172FlightReview
@@ -2446,6 +2530,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="pic100Statement"
+                  ref={registerFileField("pic100Statement")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${fileErrors.pic100Statement ? "border-red-400 bg-red-50" : "border-gray-300"}`}
                   required={!uploadedFiles["pic100Statement"]}
@@ -2471,6 +2556,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="crossCountry300Statement"
+                  ref={registerFileField("crossCountry300Statement")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${fileErrors.crossCountry300Statement ? "border-red-400 bg-red-50" : "border-gray-300"}`}
                   required={!uploadedFiles["crossCountry300Statement"]}
@@ -2529,6 +2615,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="picCrossCountryStatement"
+                  ref={registerFileField("picCrossCountryStatement")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${fileErrors.picCrossCountryStatement ? "border-red-400 bg-red-50" : "border-gray-300"}`}
                   required={!uploadedFiles["picCrossCountryStatement"]}
@@ -2628,6 +2715,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="instrumentTimeStatement"
+                  ref={registerFileField("instrumentTimeStatement")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${fileErrors.instrumentTimeStatement ? "border-red-400 bg-red-50" : "border-gray-300"}`}
                   required={!uploadedFiles["instrumentTimeStatement"]}
@@ -2677,6 +2765,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="medicalAssessment"
+                  ref={registerFileField("medicalAssessment")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.medicalAssessment
@@ -2807,6 +2896,7 @@ export default function ConversionRecencyForm() {
                         <input
                           type="file"
                           name={`dgcaExam_${detail.exam}`}
+                          ref={registerFileField(`dgcaExam_${detail.exam}`)}
                           accept="application/pdf"
                           className={`w-full px-4 py-2 border-2 border-dashed rounded-lg focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                             fileErrors[`dgcaExam_${detail.exam}`]
@@ -2904,6 +2994,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="rtrCertificate"
+                  ref={registerFileField("rtrCertificate")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.rtrCertificate
@@ -2947,6 +3038,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="frtolCertificate"
+                  ref={registerFileField("frtolCertificate")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.frtolCertificate
@@ -2995,6 +3087,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="policeVerification"
+                  ref={registerFileField("policeVerification")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.policeVerification
@@ -3023,6 +3116,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="marksheet10"
+                  ref={registerFileField("marksheet10")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.marksheet10
@@ -3051,6 +3145,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="marksheet12"
+                  ref={registerFileField("marksheet12")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.marksheet12
@@ -3144,6 +3239,7 @@ export default function ConversionRecencyForm() {
                     <input
                       type="file"
                       name="splDocument"
+                      ref={registerFileField("splDocument")}
                       accept="application/pdf"
                       className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                         fileErrors.splDocument
@@ -3211,6 +3307,7 @@ export default function ConversionRecencyForm() {
                 <input
                   type="file"
                   name="nameChangeCertificate"
+                  ref={registerFileField("nameChangeCertificate")}
                   accept="application/pdf"
                   className={`w-full px-4 py-3 border-2 border-dashed rounded-xl focus:ring-2 focus:ring-blue-300 transition-all duration-200 ${
                     fileErrors.nameChangeCertificate
@@ -3246,6 +3343,7 @@ export default function ConversionRecencyForm() {
               <label className="flex items-start mt-4">
                 <input
                   type="checkbox"
+                  ref={disclaimerRef}
                   checked={disclaimerAccepted}
                   onChange={(e) => setDisclaimerAccepted(e.target.checked)}
                   className="mt-1 mr-3 w-5 h-5 text-blue-500 focus:ring-blue-300 flex-shrink-0"
@@ -3297,6 +3395,7 @@ export default function ConversionRecencyForm() {
                   <input
                     type="file"
                     name="studentSignature"
+                    ref={registerFileField("studentSignature")}
                     accept="image/jpeg, image/jpg"
                     className={`w-full px-4 py-3 border-2 border-dashed rounded-xl ${
                       fileErrors.studentSignature
@@ -3387,6 +3486,7 @@ export default function ConversionRecencyForm() {
               <label className="flex items-start">
                 <input
                   type="checkbox"
+                  ref={declarationRef}
                   checked={declarationAccepted}
                   onChange={(e) => setDeclarationAccepted(e.target.checked)}
                   className="mt-1 mr-3 w-5 h-5 text-blue-500 focus:ring-blue-300 flex-shrink-0"
@@ -3418,6 +3518,7 @@ export default function ConversionRecencyForm() {
                   <input
                     type="file"
                     name="finalSignature"
+                    ref={registerFileField("finalSignature")}
                     accept="image/jpeg, image/jpg"
                     className={`w-full px-4 py-3 border-2 border-dashed rounded-xl ${
                       fileErrors.finalSignature
@@ -3463,7 +3564,7 @@ export default function ConversionRecencyForm() {
           {/* reCAPTCHA (disabled) */}
           
           <section className="mb-8">
-            <div className="flex justify-center">
+            <div ref={recaptchaRef} className="flex justify-center">
               <ReCAPTCHA
                 sitekey={RECAPTCHA_SITE_KEY}
                 onChange={setRecaptchaToken}
@@ -3471,6 +3572,8 @@ export default function ConversionRecencyForm() {
             </div>
           </section>
          
+
+          </fieldset>
 
           {/* Submit Button */}
           <button
