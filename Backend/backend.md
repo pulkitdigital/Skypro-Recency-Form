@@ -6,24 +6,166 @@ Express API that accepts the Conversion & Recency form submission, generates PDF
 
 | Module | Responsibility |
 |---|---|
-| `server.js` | Express app, CORS, Multer upload config, `/api/submit-conversion` route (validation + enqueue), `/api/queue-status`, `/health` |
-| `services/queueService.js` | In-memory FIFO job queue with retry/backoff; orchestrates PDF → email → Drive → Sheets per job; builds the Google Sheet row |
-| `services/pdfGenerator.js` | Renders the form-data PDF with PDFKit, then uses pdf-lib to append uploaded documents/images into a docs-only PDF and a merged PDF |
-| `services/emailService.js` | Sends the admin and student emails via the Brevo Transactional Email API, with attachments built from the three generated PDFs |
+| `server.js` | Express app, CORS, Multer upload config, reCAPTCHA verification, the three submission routes, `/api/queue-status`, `/api/job-status/:jobId`, `/health`, the orphan-upload sweep, and the Multer error handler |
+| `services/queueService.js` | In-memory FIFO job queue with retry/backoff; the terminal job registry; orchestrates PDF → email → Drive → Sheets per job; builds the Google Sheet row |
+| `services/pdfGenerator.js` | Renders the form-data PDF with PDFKit, then uses pdf-lib to append uploaded documents/images into a docs-only PDF and a merged PDF; reports documents it could not attach |
+| `services/emailService.js` | Sends the admin and student emails via the Brevo Transactional Email API, with a 20 MB per-attachment guard |
 | `services/googleService.js` | Appends a row to the Google Sheet via the Sheets API v4 (service-account auth) |
 | `services/driveService.js` | Uploads a finished PDF to Google Drive by POSTing base64 content to an external Google Apps Script web app (`App Scripts Code.js` at the repo root) |
 
+## Upload Directory
+
+`server.js` resolves its upload directory once, at boot:
+
+```js
+const uploadDir = process.env.UPLOAD_DIR || path.join(__dirname, "uploads");
+```
+
+In production this is intended to point at a **mounted Render persistent disk**, so uploaded files
+survive a deploy and land on the same filesystem as the generated PDFs. The directory is created on
+boot if missing.
+
+`UPLOAD_DIR` is **not** set in the checked-out `Backend/.env`, so a local run falls back to
+`Backend/uploads/` — the boot log prints the resolved path, which is the quickest way to confirm
+which one is in use:
+
+```
+📁 Upload dir: D:\...\Backend\uploads
+```
+
+Whether the Render service actually has the disk mounted and the variable set has not been verified
+from this repo (PLAN.md §4.1 is the intent).
+
+`pdfGenerator.js` resolves the same variable (`process.env.UPLOAD_DIR || path.join(__dirname, "../uploads")`) so both halves write to one place.
+
+### Orphan sweep
+
+Uploaded files are only referenced by id, so a student who selects files and never submits would
+otherwise leave them on disk forever. `sweepOrphanUploads()` deletes anything in `uploadDir`
+older than **6 hours** (`ORPHAN_MAX_AGE_MS`). It runs **once at startup and then hourly**
+(`setInterval(..., 60 * 60 * 1000)`).
+
+Six hours is comfortably longer than any observed form session or job processing time, so the
+sweep cannot catch an in-flight submission. It is also longer than the 30-minute job registry TTL
+but shorter than the frontend's 8-hour localStorage window — see Known Issues.
+
+## Submission Model
+
+There are two submission paths. The **per-file path is the one the frontend uses**; the multipart
+path is retained as a rollback target and is unchanged.
+
+```
+CURRENT (per-file):
+  each file, as it is selected  ──►  POST /api/upload-file      ──► { fileId, mimetype, originalname }
+  submit                        ──►  POST /api/submit-conversion-final  (JSON, no file bytes)
+                                                                 ──► { jobId }
+  then                          ──►  GET  /api/job-status/:jobId (poll to a terminal state)
+
+ROLLBACK (multipart, still live):
+  submit everything at once     ──►  POST /api/submit-conversion (multipart/form-data)
+                                                                 ──► { jobId }
+```
+
+Both routes converge on the identical `addJob({ formData, uploadedFiles, uploadDir })` call, so
+the queue, PDF pipeline, email and Sheet code are shared and unaware of which path was used.
+
 ## API Reference
 
-### `POST /api/submit-conversion`
+### `POST /api/upload-file`
 
-- **Request**: `multipart/form-data`. Body fields are the form's state keys (see `Frontend/frontend.md`) plus JSON-stringified `dgcaExams`, `sortieRows`, `dgcaExamDetails`; files are attached under the field names listed in the Multer `fields` array below.
+Accepts **one** file and returns an identifier for it. Called in the background the moment a
+student picks a file, so no file bytes travel with the final submit.
+
+- **Request**: `multipart/form-data`, single field named `file`.
 - **Response `200`**:
   ```json
-  { "success": true, "message": "Form submitted successfully! Processing in background.", "jobId": "job-<timestamp>-<rand>", "info": "You will receive a confirmation email shortly." }
+  {
+    "success": true,
+    "fileId": "1787238489855-ccb146c8-foreign-license-test.pdf",
+    "mimetype": "application/pdf",
+    "originalname": "foreign-license-test.pdf",
+    "size": 614526
+  }
   ```
-- **Response `400`**: `{ "error": "Full name is required." }` or `{ "error": "Missing required files: <comma-separated list>" }`.
-- **Response `500`**: `{ "error": "<exception message>" }`.
+  `fileId` is the on-disk filename, not a path — the server rejoins it with `uploadDir` later.
+- **Response `400`**: `{ "error": "No file received." }`, or `{ "error": "File exceeds the 2MB size limit." }` from the Multer error handler.
+
+This route applies **no file-type restriction** — type enforcement is client-side (`handleFile`)
+plus the mimetype guard on the final submit. See Known Issues.
+
+### `POST /api/submit-conversion-final`
+
+JSON body; every file is already on disk from `/api/upload-file`.
+
+- **Request**:
+  ```json
+  {
+    "formData": { "fullName": "...", "nationality": "...", "additionalRemarks": "...", "sortieRows": [], "dgcaExamDetails": [], "dgcaExams": {} },
+    "files": {
+      "passportPhoto": { "fileId": "...", "mimetype": "image/jpeg", "originalname": "..." },
+      "foreignLicense": { "fileId": "...", "mimetype": "application/pdf", "originalname": "..." }
+    },
+    "recaptchaToken": "..."
+  }
+  ```
+  `dgcaExams` / `sortieRows` / `dgcaExamDetails` are accepted as native JSON (preferred) or as
+  JSON strings (defensive, mirroring the multipart route).
+- **Response `200`**: `{ "success": true, "message": "...", "jobId": "job-<timestamp>-<rand>", "info": "..." }`
+- **Response `400`** — several distinct causes:
+  - `{ "error": "reCAPTCHA verification required. Please complete the captcha." }` (no token)
+  - `{ "error": "reCAPTCHA verification failed. Please try again." }` (Google rejected it)
+  - `{ "error": "formData is required." }` / `{ "error": "Full name is required." }`
+  - `{ "error": "Missing file type for <field>. Please re-select this document.", "expiredFields": ["<field>"] }` — the **mimetype guard**, below
+  - `{ "error": "Missing required files: <list>" }`
+- **Response `410`**: `{ "error": "Some uploaded files are no longer available. Please re-select them.", "expiredFields": ["ca40IR", "marksheet10"] }`
+- **Response `500`**: `{ "error": "<exception message>" }`
+
+#### File reconstruction, `expiredFields`, and the mimetype guard
+
+For each entry in `files`, the route rebuilds a Multer-shaped object
+(`{ fieldname, path, mimetype, originalname, size }`) so `pdfGenerator` and `queueService` need
+zero changes. Three things can go wrong, and each is reported by **field name** so the student
+re-selects only what actually broke — never the whole form:
+
+1. **No `fileId`** → the field is added to `expiredFields`.
+2. **File not on disk** (`fs.existsSync` fails — swept, or lost with an ephemeral filesystem) → added to `expiredFields`.
+3. **Missing `mimetype`** → **immediate `400`** carrying `expiredFields: [fieldName]`.
+
+The third is a hard failure rather than a guess on purpose. `pdfGenerator` partitions attachments
+*purely* on mimetype; a missing one silently empties both `imageFiles` and `pdfFiles`, so the
+merged PDF would contain the form with **no documents attached** and the job would still report
+success. The type is deliberately **not** inferred from the file extension — that would be a
+quieter way of guessing at the same risk.
+
+Cases 1 and 2 are collected across all fields and returned together as a single `410` after the
+loop, so a student re-selecting several expired files is told about all of them at once.
+
+### `POST /api/submit-conversion` (rollback path)
+
+The original multipart route. **Retained and unmodified** so the frontend can be pointed back at
+it without a backend change or data migration (see PLAN.md §8). Request is
+`multipart/form-data` with files attached under the field names in the Multer `fields` array;
+responses match `/api/submit-conversion-final`'s `200` / `400` / `500` shapes, minus the
+`expiredFields` cases, which cannot occur when the bytes arrive with the request.
+
+### `GET /api/job-status/:jobId`
+
+The single source of truth for whether a submission succeeded.
+
+- **Response `200`**: `{ "status": "<state>" }`, plus `"error"` when the state is `failed`.
+
+Resolution order: **live `jobQueue` → `finishedJobs` registry → `"unknown"`**.
+
+| State | Meaning |
+|---|---|
+| `queued` | In the queue, not yet started (internally `pending`, renamed on the way out) |
+| `processing` | Currently being worked on |
+| `retrying` | An attempt failed; waiting out the backoff before another |
+| `completed` | Every step finished — **the only success signal** |
+| `failed` | Permanently failed after 3 attempts; `error` carries the message |
+| `unknown` | Not in the queue and not in the registry — expired from the registry, or the process restarted |
+
+`unknown` is **not** success. The frontend treats it, and an exhausted poll window, as an error.
 
 ### `GET /api/queue-status`
 
@@ -38,23 +180,71 @@ Express API that accepts the Conversion & Recency form submission, generates PDF
     ]
   }
   ```
-  Note: a `"completed"` status is set internally but is **never observable here** — see Known Issues.
+
+Used only to show a **queue position** while a job is `queued`. It is no longer used to decide
+success — a job's absence from this array means nothing on its own.
 
 ### `GET /health`
 
-- **Response `200`**: `{ "status": "OK", "timestamp": "<ISO string>" }`.
+`{ "status": "OK", "timestamp": "<ISO string>" }`.
 
 ### `GET /`
 
-- **Response `200`**: plain-text liveness string, no JSON.
+Plain-text liveness string, no JSON.
+
+## reCAPTCHA
+
+**Enabled.** `verifyRecaptcha(token)` POSTs to `https://www.google.com/recaptcha/api/siteverify`
+with `RECAPTCHA_SECRET_KEY` and returns `res.data.success === true`; it returns `false` on a
+missing token or any network error. Both submission routes require a token and reject with `400`
+before any other validation.
+
+On boot the server logs which mode it is in:
+
+```
+🔐 reCAPTCHA: ENABLED         // RECAPTCHA_SECRET_KEY is set
+🔐 reCAPTCHA: DISABLED ⚠️      // it is not
+```
+
+The old always-`true` stub is still present in `server.js` but commented out.
 
 ## Multer Configuration
 
-- **Storage**: `multer.diskStorage`, destination `Backend/uploads/` (created on boot if missing).
-- **Filename pattern**: `${Date.now()}-${safeName}`, where `safeName` strips everything except `[a-zA-Z0-9._-]` from the original filename.
-- **Limit**: `fileSize: 2 * 1024 * 1024` (2 MB) per file — enforced by Multer itself, independent of the frontend's own 2 MB check.
-- **`fields` array**: one entry per upload field (`passportPhoto`, `studentSignature`, `finalSignature`, `foreignLicense`, `ca40IR`, `signalReceptionTest`, `c172CheckrideStatement`, `c172FlightReview`, `pic100Statement`, `crossCountry300Statement`, `picCrossCountryStatement`, `instrumentTimeStatement`, `medicalAssessment`, the six `dgcaExam_<key>` fields, `rtrCertificate`, `frtolCertificate`, `policeVerification`, `marksheet10`, `marksheet12`, `splDocument`, `nameChangeCertificate`), each `maxCount: 1`.
-- Multer performs **no dimension checks** — the 413×531 / 300×150 pixel requirements are enforced only client-side (see Known Issues).
+Two independent instances, sharing `uploadDir` and the same 2 MB ceiling:
+
+| | `upload` (multipart route) | `uploadSingleFile` (`/api/upload-file`) |
+|---|---|---|
+| Filename | `${Date.now()}-${safeName}` | `${Date.now()}-${crypto.randomBytes(4).toString("hex")}-${safeName}` |
+| Shape | `.fields([...])`, one entry per upload field, `maxCount: 1` | `.single("file")` |
+| Limit | `fileSize: 2 * 1024 * 1024` | same |
+
+`safeName` strips everything except `[a-zA-Z0-9._-]` from the original filename.
+
+The random suffix exists because per-file uploads are **independent, concurrent requests** rather
+than one multipart submission — two students hitting the same millisecond with the same filename
+would otherwise collide (PLAN.md §2.16).
+
+Multer performs **no dimension checks**; the 413×531 / 300×150 pixel rules are client-side only.
+
+### Multer error handler
+
+Registered after all routes:
+
+```js
+app.use((err, req, res, next) => {
+  if (err instanceof multer.MulterError) {
+    if (err.code === "LIMIT_FILE_SIZE") return res.status(400).json({ error: "File exceeds the 2MB size limit." });
+    return res.status(400).json({ error: `Upload error: ${err.message}` });
+  }
+  ...
+});
+```
+
+Without it a `LIMIT_FILE_SIZE` rejection destroys the connection with no JSON body, and the
+browser reports an indistinguishable "Network error".
+
+`server.keepAliveTimeout = 120000` is set after `listen()` to avoid proxy-vs-Node keep-alive races
+on Render.
 
 ## `getRequiredFiles(formData)` — Required-File Matrix
 
@@ -73,165 +263,319 @@ Conditionally added:
 |---|---|
 | `last6MonthsAvailable === "Yes" && irCheckGiven === "Yes"` | `ca40IR`; and if also `signalReception === "Yes"` → `signalReceptionTest` |
 | `commercialCheckride === "C172"` | `c172CheckrideStatement` |
-| `commercialCheckride !== "C172" && c172PICOption === "flightReview"` | `c172FlightReview` — **this branch is dead code**, see Known Issues |
+| otherwise, `c172PICOption === "Flight Review / Check Ride on C172 in last 24 months"` | `c172FlightReview` |
 | `hasSPL === "Yes"` | `splDocument` |
 | `nameChangeProcessed === "Yes"` | `nameChangeCertificate` |
 | for every entry in `dgcaExamDetails[]` | `dgcaExam_<exam>` |
 
-This list is diffed against the uploaded field names; anything missing produces the `400` response above.
+The `c172PICOption` comparison uses the radio's **full literal label**, matching the frontend.
+It previously compared against the short key `"flightReview"`, which never matched, leaving the
+requirement enforced client-side only.
+
+This list is diffed against the uploaded field names; anything missing produces a `400`.
 
 ## `queueService.js` — Queue Mechanics
 
-- **Storage**: plain in-memory array `jobQueue`, no external broker (Redis, etc.) — state is lost on process restart.
-- **`MAX_QUEUE_SIZE = 50`** — `addJob` throws synchronously if the queue is already full, which surfaces as the `500` error path in `server.js`.
-- **Processing**: single `processQueue()` loop, guarded by an `isProcessing` flag so only one instance ever runs; triggered via `setImmediate` the first time a job is added while idle.
-- **Retry**: up to **3 attempts** per job. On failure, `wait = Math.min(attempts * 5000, 30000)` ms, the job is moved to the back of the queue (`jobQueue.push(jobQueue.shift())`), and **the entire queue processor blocks on `await delay(wait)`** before continuing — no other job in the queue can be processed while one job is in its retry backoff window.
-- **Cleanup semantics**:
-  - **Success**: after PDF generation, emails, Drive upload, and the Sheet append all complete, all three generated PDFs (`formPdfPath`, `docsPdfPath`, `mergedPdfPath`) *and* every uploaded temp file are deleted.
-  - **Permanent failure** (3rd attempt exhausted): only the originally **uploaded** files are cleaned up (`job.data.uploadedFiles`). Any PDFs that were generated during a failed attempt are **not** cleaned up — see Known Issues.
-- **Drive upload failures are non-critical**: caught locally inside `processJob` and only logged; they do not fail or retry the job.
+- **Storage**: plain in-memory array `jobQueue`, no external broker — state is lost on process restart.
+- **`MAX_QUEUE_SIZE = 50`** — `addJob` throws synchronously when full, surfacing as the `500` path.
+- **Processing**: a single `processQueue()` loop guarded by `isProcessing`, triggered via `setImmediate` the first time a job arrives while idle.
+- **Retry**: up to **3 attempts**. On failure `wait = Math.min(attempts * 5000, 30000)` ms, the job moves to the back of the queue, and **the whole processor blocks on `await delay(wait)`** — no other job progresses during a backoff window.
+
+### Terminal job registry
+
+```js
+const finishedJobs = new Map();               // jobId → { status, error, finishedAt }
+const FINISHED_JOB_TTL_MS = 30 * 60 * 1000;   // 30 minutes
+const FINISHED_JOB_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+```
+
+`recordFinishedJob(jobId, status, error)` is called **immediately before `jobQueue.shift()`** on
+both the success and the permanent-failure branch, so a job's terminal state stays observable
+after it leaves the array.
+
+This exists because `job.status = "completed"` and `jobQueue.shift()` run back-to-back in the same
+synchronous tick — no HTTP request could ever observe `"completed"` in `jobQueue`, so the old
+frontend inferred success from the job's *absence*, which is exactly what a **failed** job also
+looks like (PLAN.md §2.1/§2.2).
+
+A sweep every 5 minutes drops entries older than 30 minutes, so the map cannot grow unbounded.
+After that window a job resolves as `unknown`, which the frontend treats as an error.
+
+### Cleanup semantics
+
+`jobData.generatedPdfPaths = { formPdfPath, docsPdfPath, mergedPdfPath }` is hoisted onto the job
+object as soon as the PDFs exist, so it outlives the local scope of `processJob`.
+
+- **Success**: all three generated PDFs *and* every uploaded temp file are deleted.
+- **Permanent failure**: the uploaded files **and** `generatedPdfPaths` are both deleted.
+- **Before a retry**: `processJob` deletes the *previous* attempt's PDFs first. Each attempt
+  generates a fresh set (a new `Date.now()` in the filename), so without this only the last
+  attempt's PDFs would ever be known to the failure handler and every earlier attempt would leak.
+
+### Non-fatal outcomes recorded on the Sheet
+
+Three things can go wrong without failing the job. Each is written to its own Sheet column so it
+stops being visible only in the logs:
+
+| Outcome | Sheet column | Source |
+|---|---|---|
+| `driveStatus` | CI | Drive upload result — folder URL, `OK`, or `Failed: <reason>` |
+| `skippedFiles` | CJ | `pdfResult.skippedFiles` — documents that could not be merged into the PDF |
+| `emailAttachmentStatus` | CK | `emailResult.skippedAttachments` — attachments dropped for exceeding 20 MB |
 
 ## `pdfGenerator.js` — PDF Pipeline
 
-Three output files are produced per submission, all under `Backend/uploads/`:
+Three output files per submission, all under `uploadDir`:
 
 | Path | Contents | Goes to |
 |---|---|---|
 | `formPdfPath` (`*-Form-Only.pdf`) | The rendered form data only (PDFKit) | Admin email, attachment 1 |
-| `docsPdfPath` (`*-Docs-Only.pdf`) | Uploaded images + PDFs only, no form data (pdf-lib) — only produced if there are any extra uploads | Admin email, attachment 2 (omitted if no extras) |
-| `mergedPdfPath` (`*-Conversion.pdf`) | Form PDF + all uploaded images/PDFs appended | Student email, the only attachment |
+| `docsPdfPath` (`*-Docs-Only.pdf`) | Uploaded images + PDFs only, no form data (pdf-lib) — only if there are extra uploads | Admin email, attachment 2 |
+| `mergedPdfPath` (`*-Conversion.pdf`) | Form PDF + all uploaded images/PDFs appended | Student email; also the PDF sent to Drive |
 
-**`EMBED_FIELDS = ["passportPhoto", "studentSignature", "finalSignature"]`** — these three are drawn directly into the form PDF's own layout (photo/signature boxes) and are excluded from the "extra documents" set so they aren't duplicated as appended pages.
+**`EMBED_FIELDS = ["passportPhoto", "studentSignature", "finalSignature"]`** — drawn directly into
+the form PDF's own photo/signature boxes and excluded from the "extra documents" set so they
+aren't duplicated as appended pages.
 
-**Two-pass pdf-lib merge**: after the PDFKit form-only PDF is finalized (`stream.on("finish")`):
-1. All non-embedded image uploads are first rendered into a single temporary "images" PDF (`buildImagesTempPdf`, one A4 page per image, PDFKit again), so images and PDFs can be merged through the same pdf-lib code path.
-2. `docsPdfPath` is built by creating a **fresh** pdf-lib document and copying in the images-temp pages + every non-embedded uploaded PDF's pages (`appendDocsToPdfLibDoc`).
-3. `mergedPdfPath` is built by copying `formPdfPath` to disk, loading it as a pdf-lib document, and running the same `appendDocsToPdfLibDoc` append against it.
+**Two-pass pdf-lib merge**, after the PDFKit form-only PDF finalizes:
+
+1. `buildImagesTempPdf()` renders all non-embedded image uploads into one temporary A4 PDF, so images and PDFs merge through the same pdf-lib path.
+2. `docsPdfPath` — a **fresh** pdf-lib document receives the images-temp pages plus every non-embedded uploaded PDF's pages (`appendDocsToPdfLibDoc`).
+3. `mergedPdfPath` — `formPdfPath` is copied, loaded as a pdf-lib document, and the same append runs against it.
 4. The temporary images PDF is deleted once both passes are done.
 
-If there are no non-embedded uploads at all, both passes are skipped and `mergedPdfPath` is just a copy of `formPdfPath`; `docsPdfPath` stays `null`.
+With no non-embedded uploads, both passes are skipped: `mergedPdfPath` is a copy of `formPdfPath`
+and `docsPdfPath` stays `null`.
 
-Page layout uses a custom `checkPageBreak(requiredSpace)` helper that adds a page (with header/footer images redrawn) whenever the next block wouldn't fit above `MAX_Y` (page height minus footer margin) — every section calls it with an estimate of the vertical space it's about to use before drawing.
+### `skippedFiles`
+
+`generatePDF` returns `skippedFiles` — an array of **fieldnames** that could not be added to the
+merge. A field is recorded when:
+
+- the file is missing from disk at merge time,
+- `imgDoc.openImage()` throws (corrupt or unreadable image),
+- the uploaded PDF fails to load or its pages fail to copy.
+
+`generatePDF` **does not throw** for these — a submission with one unreadable document still
+produces a PDF and completes. `queueService` logs the list loudly and writes it to Sheet column
+**CJ**, so a document silently missing from the merged PDF is visible on the row instead of only
+in the logs.
+
+Page layout uses `checkPageBreak(requiredSpace)`, which adds a page (redrawing header/footer)
+whenever the next block wouldn't fit above `MAX_Y`.
+
+## `emailService.js`
+
+- Single exported function `sendAdminEmail({ formData, pdfPath, uploadedFiles })` — despite the name it sends **both** the admin and the student email.
+- Singleton Brevo `TransactionalEmailsApi` client, verified once per process via `verifyConnection()`.
+- **Sending**: both emails go out under `Promise.all`, each wrapped in `sendWithRetry` — up to 3 attempts, backoff `attempt * 3000` ms. If either ultimately fails, the function throws and the job fails/retries.
+- **Subjects**: admin — `New Conversion & Recency Application – <fullName>`; student — `Conversion & Recency Application Received – SkyPro Aviation`.
+- **Returns** `{ skippedAttachments }` so the caller can record drops on the Sheet.
+
+### Attachment size guard
+
+```js
+const MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024; // 20MB — Brevo's ceiling
+```
+
+`buildAttachment(filePath, fileName)` returns `null` rather than throwing when a file is missing
+**or** over the cap. An oversize file is pushed onto `skippedAttachments` as `{ name, size }` and
+logged.
+
+Attachments are assigned as: admin gets the form-only PDF and (if uploads existed) the docs-only
+PDF; the student gets the merged PDF. `skippedAttachments` is reset per send and partitioned by
+recording its length before the student's attachment is built — anything dropped before that
+index belongs to the admin email, anything after to the student's.
+
+**The recipient is told.** `oversizeNotice(skipped)` injects a red-bordered banner into whichever
+email lost an attachment:
+
+> ⚠️ **Attachment could not be included** — **&lt;file&gt;** (&lt;size&gt;). The file exceeded the 20MB email attachment limit and could not be sent. Please contact support to obtain a copy.
+
+An email with no notice is an email with all its attachments. The same list also reaches Sheet
+column **CK**.
+
+## `driveService.js` — Apps Script Bridge
+
+- Reads the finished PDF, base64-encodes it, and POSTs `{ fileName, fileBase64, studentName, month }` to `APPS_SCRIPT_URL` with a 60s timeout. `studentName` is sanitised to `[a-zA-Z0-9-]`; `month` is `YYYY-MM`.
+- Throws on `{ success: false }`, carrying the Apps Script's own error message.
+- **Returns the entire response payload** — `{ success, fileId, folderId, folderUrl }` — not just `fileId`, so the caller can record a link to the containing folder rather than to one file.
+
+`App Scripts Code.js` (repo root) files the PDF under `<DRIVE_FOLDER_ID>/<month>/<studentName>/`,
+creating the month and student subfolders if absent, and returns:
+
+```json
+{ "success": true, "fileId": "...", "folderId": "...", "folderUrl": "https://drive.google.com/drive/folders/<folderId>" }
+```
+
+### The Drive Upload column (CI)
+
+`processJob` captures the result of the **first** `uploadToDrive` call (the merged Conversion PDF).
+Both uploads target the same student folder, so one URL covers both PDFs.
+
+| Outcome | Column CI |
+|---|---|
+| Success | the folder URL |
+| Success, but the Apps Script has not been redeployed | `OK` |
+| Second upload failed after the first succeeded | `<folder URL> (Documents.pdf upload failed: <reason>)` |
+| First upload failed | `Failed: <reason>` |
+
+`driveResult` is declared **outside** the `try` precisely so the partial case keeps the folder link
+instead of discarding it.
+
+Drive upload remains **non-critical** — every failure is caught inside `processJob` and logged; it
+never fails or retries the job.
+
+> ⚠️ `folderId`/`folderUrl` only appear once the Apps Script is **redeployed as a new version**.
+> Editing the script does nothing to the live web app URL. Until then the response carries only
+> `{ success, fileId }`, `folderUrl` is `undefined`, and the column falls back to `OK`. See Known Issues.
 
 ## `googleService.js` — Sheet Integration
 
-- Auth: `google.auth.GoogleAuth` with `credentials` parsed from `GOOGLE_SERVICE_ACCOUNT_JSON`, scope `spreadsheets`.
-- Target: `sheets.spreadsheets.values.append` against `SHEET_ID`, range `"Recency and Conversion Form!A1"` (the tab name in the live sheet — the code comment still says "Conversion" but the actual `range` string points at `"Recency and Conversion Form"`).
-- `appendConversionRow(row)` takes the flat array built by `queueService.js`'s `buildSheetRow()` and appends it as one new row, `valueInputOption: "USER_ENTERED"`.
+- Auth: `google.auth.GoogleAuth` with credentials parsed from `GOOGLE_SERVICE_ACCOUNT_JSON`, scope `spreadsheets`.
+- Target: `sheets.spreadsheets.values.append` against `SHEET_ID`, range `"Recency and Conversion Form!A1"`, `valueInputOption: "USER_ENTERED"`.
+- `appendConversionRow(row)` appends the flat array from `buildSheetRow()` as one new row.
 
-### Column Map (A → CH, after this change)
+### Column Map — A → CK (89 columns)
+
+`buildSheetRow()` returns a **positional** array. Every entry carries its column letter as a
+comment in the source, and all 89 labels have been checked against their true positions.
+
+> **Append only.** Inserting a value anywhere above CK shifts every later column and corrupts the
+> sheet against its header row and all historical rows.
 
 | Col | Source |
 |---|---|
 | A | submission timestamp (`Asia/Kolkata`) |
-| B | `formData.fullName` |
-| C | `formData.age` |
-| D | `formData.gender` |
-| E | `formData.mobile` |
-| F | `formData.email` |
-| G | `passportPhoto` attached? |
-| H | `formData.contractingState` |
-| I | `formData.licenseValidity` |
-| J | `formData.licenseEndorsement` |
-| K | `foreignLicense` attached? |
-| L | SE hours `H:MM` |
-| M | ME hours `H:MM` (or `"N/A"` unless `licenseEndorsement === "SE ME IR"`) |
-| N | `formData.totalHours` |
-| O | `formData.aircraftTypes` |
-| P | `formData.lastFlightDate` |
-| Q | `formData.last6MonthsAvailable` |
-| R | sortie row count |
-| S | total Day PIC (formatted) |
-| T | total Night PIC (formatted) |
-| U | total Night LDG |
-| V | total Night TO |
-| W | total IF (formatted) |
-| X | `formData.irCheckGiven` |
-| Y | `formData.irCheckAircraft` |
-| Z | `formData.irCheckDate` |
-| AA | `formData.irCheckValidity` |
-| AB | `ca40IR` attached? |
-| AC | `formData.signalReception` |
-| AD | `formData.signalReceptionDate` |
-| AE | `formData.signalReceptionValidity` |
-| AF | `signalReceptionTest` attached? |
-| AG | `formData.commercialCheckride` |
-| AH | `formData.c172CheckrideDate` |
-| AI | `c172CheckrideStatement` attached? |
-| AJ | `formData.c172PICOption` |
-| AK | `c172FlightReview` attached? |
-| AL | total PIC experience `H:MM` |
-| AM | `pic100Statement` attached? |
-| AN | `crossCountry300Statement` attached? |
-| AO | total PIC cross-country `H:MM` |
-| AP | `picCrossCountryStatement` attached? |
-| AQ | `formData.totalInstrumentTime` |
-| AR | instrument actual `H:MM` |
-| AS | instrument simulator `H:MM` |
-| AT | `instrumentTimeStatement` attached? |
-| AU | `formData.medicalValidity` |
-| AV | `medicalAssessment` attached? |
-| AW | DGCA exams summary string |
-| AX–AZ | Air Navigation: result date, validity, `dgcaExam_airNavigation` attached? |
-| BA–BC | Meteorology: result date, validity, attached? |
-| BD–BF | Air Regulations: result date, validity, attached? |
-| BG–BI | Technical General: result date, validity, attached? |
-| BJ–BM | Technical Specific: result date, validity, aircraft, attached? |
-| BN–BP | Composite Paper: result date, validity, attached? |
-| BQ | `rtrCertificate` attached? |
-| BR | `formData.rtrValidity` |
-| BS | `frtolCertificate` attached? |
-| BT | `formData.policeVerificationDate` |
-| BU | `policeVerification` attached? |
-| BV | `marksheet10` attached? |
-| BW | `marksheet12` attached? |
-| BX | `formData.hasSPL` |
-| BY | `formData.splIssueDate` |
-| BZ | `formData.splValidity` |
-| CA | `splDocument` attached? |
-| CB | `formData.nameChangeProcessed` |
-| CC | `nameChangeCertificate` attached? |
-| CD | `studentSignature` attached? |
-| CE | `finalSignature` attached? |
-| CF | `formData.hearAboutUs` |
-| **CG** | **`formData.nationality`** *(new — header must be added manually)* |
-| **CH** | **`formData.additionalRemarks`** *(new — header must be added manually)* |
+| B | `fullName` |
+| C | `age` |
+| D | `gender` |
+| **E** | **`nationality`** |
+| F | `mobile` |
+| G | `email` |
+| H | `passportPhoto` attached? |
+| I | `contractingState` |
+| J | `licenseValidity` |
+| K | `licenseEndorsement` |
+| L | `foreignLicense` attached? |
+| M | SE hours `H:MM` |
+| N | ME hours `H:MM`, or `"N/A"` unless `licenseEndorsement === "SE ME IR"` |
+| O | `totalHours` |
+| P | `aircraftTypes` |
+| Q | `lastFlightDate` |
+| R | `last6MonthsAvailable` |
+| S | sortie row count |
+| T | total Day PIC (`Hh Mm`) |
+| U | total Night PIC |
+| V | total Night LDG |
+| W | total Night TO |
+| X | total IF |
+| Y | `irCheckGiven` |
+| Z | `irCheckAircraft` |
+| AA | `irCheckDate` |
+| AB | `irCheckValidity` |
+| AC | `ca40IR` attached? |
+| AD | `signalReception` |
+| AE | `signalReceptionDate` |
+| AF | `signalReceptionValidity` |
+| AG | `signalReceptionTest` attached? |
+| AH | `commercialCheckride` |
+| AI | `c172CheckrideDate` |
+| AJ | `c172CheckrideStatement` attached? |
+| AK | `c172PICOption` |
+| AL | `c172FlightReview` attached? |
+| AM | total PIC experience `H:MM` |
+| AN | `pic100Statement` attached? |
+| AO | `crossCountry300Statement` attached? |
+| AP | total PIC cross-country `H:MM` |
+| AQ | `picCrossCountryStatement` attached? |
+| AR | `totalInstrumentTime` |
+| AS | instrument actual `H:MM` |
+| AT | instrument simulator `H:MM` |
+| AU | `instrumentTimeStatement` attached? |
+| AV | `medicalValidity` |
+| AW | `medicalAssessment` attached? |
+| AX | DGCA exams summary string |
+| AY–BA | Air Navigation: result date, validity, attached? |
+| BB–BD | Meteorology: result date, validity, attached? |
+| BE–BG | Air Regulations: result date, validity, attached? |
+| BH–BJ | Technical General: result date, validity, attached? |
+| BK–BN | Technical Specific: result date, validity, **aircraft**, attached? |
+| BO–BQ | Composite Paper: result date, validity, attached? |
+| BR | `rtrCertificate` attached? |
+| BS | `rtrValidity` |
+| BT | `frtolCertificate` attached? |
+| BU | `policeVerificationDate` |
+| BV | `policeVerification` attached? |
+| BW | `marksheet10` attached? |
+| BX | `marksheet12` attached? |
+| BY | `hasSPL` |
+| BZ | `splIssueDate` |
+| CA | `splValidity` |
+| CB | `splDocument` attached? |
+| CC | `nameChangeProcessed` |
+| CD | `nameChangeCertificate` attached? |
+| CE | `studentSignature` attached? |
+| CF | `finalSignature` attached? |
+| CG | `hearAboutUs` |
+| **CH** | **`additionalRemarks`** |
+| CI | **Drive Upload** — folder URL / `OK` / `Failed: <reason>` |
+| CJ | **Documents Skipped** — `skippedFiles`, comma-joined |
+| CK | **Email Attachments** — `emailAttachmentStatus` |
 
-## `driveService.js` — Apps Script Bridge
+"attached?" columns render `Attached` / `Not Attached`.
 
-- Reads the finished PDF off disk, base64-encodes it, and POSTs `{ fileName, fileBase64, studentName, month }` to `process.env.APPS_SCRIPT_URL`, `timeout: 60000` (60s).
-- `App Scripts Code.js` (repo root) is the receiving `doPost` handler: it files the PDF under `<DRIVE_FOLDER_ID>/<month>/<studentName>/` in Google Drive, creating the month and student subfolders if they don't exist, and returns `{ success, fileId }`.
-- As noted above, a failure here (network error, bad response, non-`success` payload) is caught inside `queueService.js`'s `processJob` and only logged — it never fails or retries the job.
+The DGCA summary in AX formats each checked exam as
+`<label>: <resultDate> – <status>`, where status is `❌ EXPIRED`, `⚠️ SPL EXAM REQUIRED`, or
+`✅ Valid until <date>`; the string is `None` when no exams are checked.
 
-## `emailService.js`
-
-- Single exported function, `sendAdminEmail({ formData, pdfPath, uploadedFiles })` (despite the name, it sends **both** the admin and the student email).
-- Uses a singleton Brevo `TransactionalEmailsApi` client (`createBrevoClient`), verified once per process via `verifyConnection()` (calls `AccountApi.getAccount()`).
-- **Attachments** are built with `buildAttachment(filePath, fileName)`, which skips (with a log, not a throw) any file that's missing or over the hardcoded 20 MB Brevo attachment cap:
-  - Admin gets up to 2 attachments: the form-only PDF (always, if present) and the docs-only PDF (only if uploads existed).
-  - Student gets 1 attachment: the merged PDF.
-- **Sending**: both emails are dispatched with `Promise.all`, each individually wrapped in `sendWithRetry` — up to 3 attempts, backoff `attempt * 3000` ms. If either ultimately fails after all retries, the whole function throws (which surfaces back to `queueService.js` as a job failure/retry).
-- Subjects: admin — `New Conversion & Recency Application – <fullName>`; student — `Conversion & Recency Application Received – SkyPro Aviation`. Both bodies are inline HTML strings built from `formData` (not covered field-by-field here since neither `nationality` nor `additionalRemarks` were added to the email body — this task only wires them into the PDF and Sheet, per spec).
+Sortie totals (T–X) **exclude** rows marked `OUT OF RECENCY`, matching the frontend's summary.
 
 ## Environment Variables
 
 | Variable | Read by | Purpose |
 |---|---|---|
 | `PORT` | `server.js` | HTTP port (default `5000`) |
+| `UPLOAD_DIR` | `server.js`, `pdfGenerator.js` | Upload/PDF working directory. Set to the mounted Render persistent disk in production; falls back to `Backend/uploads/` |
 | `BREVO_API_KEY` | `emailService.js` | Brevo Transactional Email API auth |
 | `MAIL_FROM` | `emailService.js` | From-address for both emails |
 | `ADMIN_EMAIL` | `emailService.js` | Recipient of the admin notification email |
-| `RECAPTCHA_SECRET_KEY` | `server.js` | Present but unused — see Known Issues |
+| `RECAPTCHA_SECRET_KEY` | `server.js` | reCAPTCHA v2 server-side verification — **in use**; its absence downgrades the boot log to `DISABLED ⚠️` |
 | `SHEET_ID` | `googleService.js` | Target spreadsheet ID |
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | `googleService.js` | Full service-account credentials JSON (single-line) |
-| `DRIVE_FOLDER_ID` | `App Scripts Code.js` (hardcoded there, not read from this repo's `.env` — see Security Notes in root README) | Root Drive folder for archived PDFs |
-| `APPS_SCRIPT_URL` | `driveService.js` | Target URL for the Drive-upload Apps Script web app |
-| `MAX_FILE_SIZE_MB`, `ALLOWED_ORIGINS`, `NODE_ENV` | present in `.env`, not read anywhere in the current `server.js`/service code | reserved / unused |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | `googleService.js` | Full service-account credentials JSON (single line) |
+| `DRIVE_FOLDER_ID` | `App Scripts Code.js` (hardcoded there, not read from this `.env`) | Root Drive folder for archived PDFs |
+| `APPS_SCRIPT_URL` | `driveService.js` | Target URL of the deployed Drive-upload Apps Script web app |
+| `MAX_FILE_SIZE_MB`, `ALLOWED_ORIGINS`, `NODE_ENV` | present in `.env`, not read anywhere | reserved / unused — the 2 MB cap is hardcoded and CORS is wide open (`cors()` with no options) |
 
 ## Known Issues
 
-- **`getRequiredFiles()` has a dead branch.** It checks `formData.c172PICOption === "flightReview"`, but the frontend radio's actual value is the literal string `"Flight Review / Check Ride on C172 in last 24 months"` (see `Frontend/frontend.md`). The two never match, so this server-side condition never fires and `c172FlightReview` is never enforced as required by the backend — only the frontend's own (correctly-matching) check in `handleSubmit` blocks that case.
-- **`job.status = "completed"` is never observable via `/api/queue-status`.** In `processQueue()`, `job.status = "completed"` and `jobQueue.shift()` execute back-to-back with no `await` between them, so the completed job is removed from `jobQueue` in the same synchronous tick it's marked completed — no HTTP request can ever poll and see `"completed"`. (The frontend's poll loop relies on this by treating a job's *absence* from the list as success — see the matching known issue in `Frontend/frontend.md`.)
-- **Generated PDFs leak on permanent job failure.** `queueService.js`'s failure-cleanup path only deletes `job.data.uploadedFiles`; the `formPdfPath`/`docsPdfPath`/`mergedPdfPath` produced during the failed attempt(s) are never referenced or deleted, and accumulate in `Backend/uploads/`.
-- **`pdfGenerator.js` hardcodes its upload directory** as `path.join(__dirname, "../uploads")` rather than reading it from an environment variable, duplicating the same hardcoded path already used in `server.js`.
-- **No Multer error handler is registered.** If a file exceeds the 2 MB `limits.fileSize`, Multer's default behavior (an unhandled `LIMIT_FILE_SIZE` error) terminates the request without ever reaching the route handler's JSON error responses — the client sees a raw connection failure/500 with no structured error body, not the friendly `400` message a normal validation failure would produce.
+- **The Apps Script must be redeployed as a NEW VERSION before `folderUrl` appears.** Editing the
+  script in the editor does nothing to the live web app URL. Verified against the live
+  `APPS_SCRIPT_URL`: it still answers with `{ success: true, fileId }` and no `folderId`/`folderUrl`,
+  so Sheet column CI currently records `OK` rather than a link. Fix: Apps Script editor →
+  **Deploy → Manage deployments →** edit the active deployment → **Version: New version → Deploy**,
+  keeping the same deployment so `APPS_SCRIPT_URL` stays valid.
+- **`buildImagesTempPdf()` leaves a blank page when an image fails.** It calls
+  `imgDoc.addPage({ size: "A4", margin: 0 })` *before* `imgDoc.openImage(file.path)`. If
+  `openImage` throws, the `catch` records the field in `skippedFiles` — but the page it already
+  added stays in the document. The result is a blank A4 page in the merged PDF for every image
+  that fails to decode. Moving `openImage` above `addPage` would fix it.
+- **`/api/upload-file` accepts any file type.** It has no mimetype or extension filter, so the
+  only type enforcement is the client-side check in `handleFile` and the presence-only mimetype
+  guard on the final submit. A crafted request can put arbitrary content in `uploadDir`; it is
+  never executed or served back, but it is stored.
+- **Retry backoff blocks the whole queue.** `await delay(wait)` sits in the shared `processQueue`
+  loop, so one job's 5–30s backoff stalls every other queued job (PLAN.md §2.10).
+- **`MAX_QUEUE_SIZE = 50`** is a hard ceiling — a 100-student batch would be rejected with a `500`
+  once the queue filled (PLAN.md §2.9).
+- **Queue state is lost on restart.** `jobQueue` and `finishedJobs` are in-memory only. A deploy or
+  crash mid-processing loses queued jobs; their `jobId` then resolves as `unknown`, which the
+  frontend correctly reports as "could not confirm" rather than success.
+- **The orphan sweep window is shorter than the frontend's persistence window.** Files are deleted
+  after 6 hours, but localStorage keeps `uploadedFiles` for 8 hours. A student who leaves the form
+  open for 6–8 hours returns to fields showing "✓ Uploaded" whose bytes are gone. This is handled
+  rather than silent — the submit returns `410` naming exactly those fields — but the two windows
+  disagree by design and could be reconciled.
+- **CORS is wide open.** `app.use(cors())` with no options; `ALLOWED_ORIGINS` is present in `.env`
+  but unread.
+- **No rate limiting** on any endpoint, including `/api/upload-file`.

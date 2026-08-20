@@ -10,6 +10,13 @@
 > Items that could **not** be verified from source are isolated in §9 and must not be treated
 > as facts. The form is live in production — nothing here ships without the §7 test pass.
 
+> **Implementation status.** Phase 1 (§4) and Phase 2 (§5) are **implemented in the codebase**.
+> Each §2 finding below is tagged ✅ SHIPPED or ⬜ OPEN against the current source. "Shipped" means
+> the code is written and reads correctly — it does **not** mean the §7 test pass has been run.
+> §7 and §9 record what has and has not actually been exercised, and both remain the honest
+> account. One shipped item is additionally **blocked on a deploy step outside this repo** — see
+> §5.5.
+
 ---
 
 ## 1. Two Independent Problems
@@ -30,7 +37,7 @@ Problem B is the more serious of the two. It is not a hypothesis; the mechanism 
 
 ## 2. Verified Findings
 
-### 2.1 🔴 Failed jobs are reported to the student as success — CONFIRMED
+### 2.1 🔴 Failed jobs are reported to the student as success — CONFIRMED · ✅ SHIPPED (§5.1–5.3)
 
 `queueService.js`, permanent-failure branch:
 
@@ -54,7 +61,7 @@ if (!currentJob) { jobCompleted = true; break; }   // absence treated as success
 
 **A job that failed all 3 attempts produces the same client-side outcome as a job that succeeded.**
 
-### 2.2 🔴 `"completed"` is unobservable — CONFIRMED
+### 2.2 🔴 `"completed"` is unobservable — CONFIRMED · ✅ SHIPPED (§5.1)
 
 Success branch of `processQueue`:
 
@@ -74,7 +81,7 @@ success detection — genuine and false alike — flows through the `!currentJob
 > without first adding a terminal-status source would make *every* submission report failure.
 > §5 must land before or with that change.
 
-### 2.3 🔴 A reconstructed file object without `mimetype` silently drops all documents
+### 2.3 🔴 A reconstructed file object without `mimetype` silently drops all documents · ✅ SHIPPED (§4.3)
 
 `pdfGenerator.js` partitions attachments purely on `mimetype`:
 
@@ -95,7 +102,7 @@ Drive folder.
 localStorage → submit payload → reconstructed object. This is the single highest-risk item in
 Phase 1.
 
-### 2.4 🟠 Generated PDFs leak on failure
+### 2.4 🟠 Generated PDFs leak on failure · ✅ SHIPPED (§5.6)
 
 `processJob` creates `formPdfPath`, `docsPdfPath`, `mergedPdfPath` in local scope. Cleanup runs only
 at the end, after every step succeeds. On `throw`, those paths are lost with the stack frame.
@@ -107,7 +114,7 @@ PDFs. Each retry regenerates with a fresh `Date.now()` timestamp.
 
 Matches the README note that `Backend/uploads/` holds leftovers from prior runs.
 
-### 2.5 🟠 `pdfGenerator.js` hardcodes its own upload directory
+### 2.5 🟠 `pdfGenerator.js` hardcodes its own upload directory · ✅ SHIPPED (§4.1)
 
 ```js
 const uploadDir = path.join(__dirname, "../uploads");   // ignores process.env
@@ -117,7 +124,7 @@ Once a persistent disk is mounted (§3.1), uploads land in `/var/data/uploads` w
 are written to `Backend/uploads` — on the ephemeral filesystem. Both must read the same env var, or
 the disk buys nothing for generated output.
 
-### 2.6 🟠 Error-branch ordering makes every timeout read as a connectivity failure
+### 2.6 🟠 Error-branch ordering makes every timeout read as a connectivity failure · ✅ SHIPPED (§4.10)
 
 ```js
 } else if (err.request) {                    // axios timeouts also set err.request
@@ -128,7 +135,7 @@ the disk buys nothing for generated output.
 `ECONNABORTED` must be tested first. Until then the logs cannot distinguish a timeout from a
 genuine connectivity failure — which is why the original diagnosis took as long as it did.
 
-### 2.7 🟠 Poll window is shorter than real processing time
+### 2.7 🟠 Poll window is shorter than real processing time · ✅ SHIPPED (§5.4)
 
 `maxPollAttempts = 60` → ~60s, plus ~6s of hardcoded `await delay(2000)` steps that display
 fabricated progress ("Generating your documents…") unconnected to backend state.
@@ -138,7 +145,7 @@ exits and falls straight through to the success message.
 
 **Any submission slower than ~60s is currently shown a false success.**
 
-### 2.8 🟡 Backend never enforces the `c172FlightReview` requirement
+### 2.8 🟡 Backend never enforces the `c172FlightReview` requirement · ✅ SHIPPED (§5.8)
 
 ```js
 } else if (formData.c172PICOption === "flightReview") {     // getRequiredFiles()
@@ -147,12 +154,12 @@ exits and falls straight through to the success message.
 `form.jsx` submits the literal string `"Flight Review / Check Ride on C172 in last 24 months"`.
 The comparison is never true. Server-side enforcement is currently supplied only by the frontend.
 
-### 2.9 🟡 `MAX_QUEUE_SIZE = 50`
+### 2.9 🟡 `MAX_QUEUE_SIZE = 50` · ⬜ OPEN (§6)
 
 Job 51 makes `addJob` throw → HTTP 500. Fine at present volume; a hard ceiling under a 100-student
 batch.
 
-### 2.10 🟡 Retry backoff blocks the whole queue
+### 2.10 🟡 Retry backoff blocks the whole queue · ⬜ OPEN (§6)
 
 ```js
 await delay(wait);   // inside the processQueue while-loop
@@ -160,7 +167,7 @@ await delay(wait);   // inside the processQueue while-loop
 
 Up to 30s per retry during which no other job progresses.
 
-### 2.11 🟡 Drive failure is swallowed with no visible trace
+### 2.11 🟡 Drive failure is swallowed with no visible trace · ✅ SHIPPED (§5.5)
 
 ```js
 } catch (driveErr) {
@@ -174,7 +181,7 @@ Recorded nowhere except ephemeral logs.
 Treating Drive as non-critical is the **right** call (the PDF still reaches admin and student by
 email). The gap is visibility, not severity.
 
-### 2.12 🟡 Base64 Drive upload is memory-heavy
+### 2.12 🟡 Base64 Drive upload is memory-heavy · ⬜ OPEN (§9.2)
 
 ```js
 const fileBuffer = fs.readFileSync(filePath);        // e.g. 9.5MB Buffer
@@ -197,19 +204,24 @@ Per the README, Puppeteer is used only by `previewPdf.js`, a standalone local sc
 > launches in production. Moving it to `devDependencies` remains worthwhile — it pulls ~400MB of
 > Chromium on every Render build — but it is a **build-time** win, not a runtime one.
 
-### 2.14 🟡 Open endpoints, no rate limiting, reCAPTCHA disabled
+### 2.14 🟡 Open endpoints, no rate limiting, reCAPTCHA disabled · ◐ PARTLY SHIPPED
 
-`verifyRecaptcha()` returns `true` unconditionally; `app.use(cors())` allows all origins; there is
-no rate limiter. Documented env vars `ALLOWED_ORIGINS` and `MAX_FILE_SIZE_MB` are never read.
+**reCAPTCHA is now enforced.** `verifyRecaptcha()` calls Google's `siteverify` with
+`RECAPTCHA_SECRET_KEY` and returns `res.data.success === true`; both submission routes reject with
+400 before any other validation, and the frontend widget gates the submit button. The old
+always-`true` stub remains in `server.js`, commented out.
 
-Exposure rises with §4.2: a per-file endpoint can be scripted to fill the disk. Mitigations in §6.
+**Still open:** `app.use(cors())` allows all origins, there is no rate limiter, and
+`/api/upload-file` applies no file-type filter. `ALLOWED_ORIGINS` and `MAX_FILE_SIZE_MB` are still
+never read. Exposure rose with §4.2 as predicted: the per-file endpoint can be scripted to fill the
+disk, bounded only by the 6-hour sweep. Mitigations in §6.
 
-### 2.15 🟡 No multer error handler
+### 2.15 🟡 No multer error handler · ✅ SHIPPED (§4.4)
 
 A `LIMIT_FILE_SIZE` rejection destroys the connection with no JSON response — the browser surfaces
 it as yet another "Network error."
 
-### 2.16 🟡 Filename collision window
+### 2.16 🟡 Filename collision window · ✅ SHIPPED (§4.2)
 
 ```js
 cb(null, `${Date.now()}-${safeName}`);
@@ -218,7 +230,7 @@ cb(null, `${Date.now()}-${safeName}`);
 Two uploads of the same original filename within the same millisecond overwrite each other. Rare
 today (one multipart request); more reachable once uploads are independent and concurrent.
 
-### 2.17 🟡 localStorage expiry is 2h
+### 2.17 🟡 localStorage expiry is 2h · ✅ SHIPPED (§4.11)
 
 `STORAGE_EXPIRY = 2 * 60 * 60 * 1000`. A student who takes two hours loses the form on refresh.
 
@@ -368,24 +380,50 @@ client-side loop counter; touches no validation or form state.
 
 Show queue position from `queueLength`, already returned by `/api/queue-status`.
 
-### 5.5 Sheet Status column
+### 5.5 Sheet outcome columns · ✅ SHIPPED, ⚠️ one deploy step outstanding
 
-`PENDING` on enqueue → `PROCESSING` → `DONE` / `FAILED` (+ error text).
+The per-job `PENDING → PROCESSING → DONE` Sheet status was **not** built. What shipped instead is
+three append-only outcome columns on the existing row, which covers the visibility gap in §2.11
+without a second write path:
 
-Two benefits: jobs survive a restart, and the client gets live visibility. Add a **Drive Upload**
-column (OK / Failed) so §2.11 stops being invisible.
+| Col | Column | Values |
+|---|---|---|
+| CI | Drive Upload | folder URL · `OK` · `Failed: <reason>` · `<folder URL> (Documents.pdf upload failed: …)` |
+| CJ | Documents Skipped | `skippedFiles` from `pdfGenerator`, comma-joined |
+| CK | Email Attachments | attachments dropped by the 20MB guard (§5.7) |
+
+`App Scripts Code.js` and `driveService.js` now return `folderId`/`folderUrl`, so CI holds a
+clickable link to the student's folder — which contains both `Conversion.pdf` and `Documents.pdf` —
+rather than a single file link. `driveResult` is captured outside the `try` so a partial failure
+keeps the folder link instead of discarding it. Drive remains non-critical.
+
+> ⚠️ **Blocked on a deploy step outside this repo.** The Apps Script must be redeployed as a
+> **new version** (Deploy → Manage deployments → New version) before `folderUrl` appears. Verified
+> against the live `APPS_SCRIPT_URL` on 20 Aug 2026: it still answers `{ success: true, fileId }`
+> with no `folderId`/`folderUrl`, so CI currently records the `OK` fallback. The backward-compatible
+> fallback is deliberate — the column must never read `"undefined"`.
+
+Jobs still do **not** survive a restart; that was the other half of the original proposal and was
+not built. A job lost to a restart resolves as `unknown`, which the frontend reports as
+"could not confirm" rather than success — the safe outcome, but not the same as durability.
 
 ### 5.6 Generated-PDF cleanup on failure
 
 Hoist the three generated paths so the permanent-failure handler can delete them (§2.4).
 
-### 5.7 Email attachment size guard
+### 5.7 Email attachment size guard · ✅ SHIPPED
 
-If the merged PDF exceeds Brevo's attachment ceiling, send a Drive link instead of an attachment.
-Email failure is currently **critical** — it fails the whole job — so an oversized PDF can sink a
-submission whose PDF was generated and uploaded successfully.
+`emailService.js` has now been reviewed, which resolves §9.1. The ceiling is
+`MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024` (20MB, Brevo's limit), and attachments are inline base64.
 
-> Depends on §9.1 — confirm the actual limit from `emailService.js` before implementing.
+`buildAttachment()` returns `null` rather than throwing when a file is missing or oversized, so an
+oversized PDF no longer sinks the job. The drop is surfaced three ways: pushed onto
+`skippedAttachments`, returned to `queueService` for Sheet column CK, and injected into the
+affected email as a red notice banner telling the recipient which file was omitted and to contact
+support for a copy.
+
+A Drive link is **not** substituted for the attachment — the recipient is told to contact support
+instead. Worth revisiting now that CI carries a real folder URL.
 
 ### 5.8 Backend `c172FlightReview` condition
 
@@ -397,9 +435,10 @@ Compare against the literal string the frontend sends, or normalise both to a sh
 
 | Item | Note |
 |---|---|
-| Re-enable reCAPTCHA | `verifyRecaptcha` currently returns `true` unconditionally |
+| ~~Re-enable reCAPTCHA~~ | ✅ **Done** — `verifyRecaptcha` now calls Google's `siteverify`; both routes reject a missing or invalid token |
 | Lock CORS to `ALLOWED_ORIGINS` | Env var documented but unread |
-| Rate-limit `/api/upload-file` | Per-IP, and a per-session file cap (~45) |
+| Rate-limit `/api/upload-file` | Per-IP, and a per-session file cap (~45). Still open |
+| Restrict `/api/upload-file` by type | It currently accepts **any** mimetype; only the client checks type |
 | Disk guard | Reject uploads above ~80% disk use, log an alert |
 | Raise `MAX_QUEUE_SIZE` | 50 is a hard ceiling for a 100-student batch (§2.9) |
 | Non-blocking retry backoff | §2.10 |
@@ -412,6 +451,10 @@ Compare against the literal string the frontend sends, or normalise both to a sh
 
 Nothing ships without these passing on a staging deploy.
 
+> **Nothing in this section has been ticked off.** The code for §4 and §5 is written, and parts of
+> it have been exercised in isolation (see the note after §7.6), but the golden path has not been
+> run end-to-end against real credentials. Treat every unchecked box below as genuinely unchecked.
+
 ### 7.1 Golden path
 - [ ] Every file shows progress and reaches ✓ Uploaded
 - [ ] Submit responds in < 3s
@@ -419,7 +462,7 @@ Nothing ships without these passing on a staging deploy.
 - [ ] **`Documents.pdf` exists and is non-empty** ← proves §2.3
 - [ ] Page count matches the old flow for the same inputs
 - [ ] Admin (2 attachments) and student emails delivered
-- [ ] Sheet row correct across all 84 columns
+- [ ] Sheet row correct across all **89** columns (A → CK — the count grew with `nationality` at E and the three outcome columns CI/CJ/CK)
 - [ ] `uploads/` empty after completion
 
 ### 7.2 Slow network (DevTools → Slow 4G)
@@ -438,15 +481,35 @@ Nothing ships without these passing on a staging deploy.
 - [ ] File > 2MB → clear message, not "Network error" ← proves §2.15
 - [ ] Delete an uploaded file from disk, then submit → HTTP 410 naming only that field
 - [ ] Break the Apps Script URL → job still completes, Sheet records Drive = Failed ← §2.11
+- [ ] Drive succeeds → Sheet column CI holds a **folder URL that opens both PDFs** ← §5.5 (needs the Apps Script redeploy first)
+- [ ] Corrupt an uploaded image → job completes, Sheet column CJ names the dropped field ← `skippedFiles`
 
 ### 7.5 Long session
 - [ ] Upload, wait 2h, submit → succeeds
+- [ ] Upload, wait **7h**, submit → the 6h sweep has removed the files; expect a clean 410 naming them, not a false success (localStorage holds 8h — the two windows disagree by design)
 - [ ] Deploy mid-session with disk attached → files survive
 - [ ] Refresh mid-form → uploaded files still ✓
 
 ### 7.6 Heavy submission
 - [ ] ~40 documents at 2MB each → completes without poll-window expiry
 - [ ] Measure and record actual wall-clock processing time ← feeds §9.3
+
+### 7.7 Form UX (Part A)
+- [x] Submit blocked on a missing document scrolls to **that field**, not to an unrelated red element — the old class scan landed 2722px away from the failing `marksheet12`
+- [x] While `loading`, every control is uneditable — measured 91/91 `:disabled`, including file pickers and the sortie Add/Delete buttons
+- [x] Uploading a file does not move the page — 134 scroll samples across a 600KB upload, all identical
+- [ ] Force a terminal failure → fields editable again with data intact *(the code path is `finally { setLoading(false) }`, but reaching it in a browser needs a completed reCAPTCHA — not exercised)*
+
+**What has actually been exercised so far**, outside a full golden-path run:
+
+- `POST /api/upload-file` end-to-end from the real form — file on disk, correct `fileId`/`mimetype`.
+- The Drive leg against the live Apps Script: two PDFs uploaded, both landing in one student folder,
+  confirmed via Drive metadata (shared `parentId`). This is what established that the deployed
+  script still returns no `folderUrl`.
+- The Part A items ticked above.
+
+Everything else — Sheet write, email delivery, the queue's terminal states under a real job — is
+untested. See §9.
 
 ---
 
@@ -468,8 +531,27 @@ Phase 2 modifies `queueService` and `form.jsx` — tag the release before deploy
 
 These are **not** established. Do not build on them without measuring first.
 
-**9.1 Brevo attachment ceiling.** `emailService.js` has not been reviewed. Whether attachments are
-inline base64 or hosted, and whether any size guard exists, is unknown. §5.7 depends on this.
+**9.0 The Sheet-write and email-delivery legs have never been run against real credentials.**
+This is the largest gap and it has not closed. `googleService.appendConversionRow()` and
+`emailService.sendAdminEmail()` have been **read**, not **executed**. Specifically, none of the
+following has been observed happening:
+
+- a row actually landing in the live Sheet, or its 89 values landing under the right headers;
+- the header row containing the columns this plan assumes (E `nationality`, CG `hearAboutUs`,
+  CH `additionalRemarks`, CI/CJ/CK outcomes) — the sheet is written **positionally**, so a header
+  row that disagrees corrupts silently rather than erroring;
+- an admin or student email arriving, with or without attachments;
+- the 20MB guard firing on a real oversized PDF;
+- a job reaching `completed` through the real queue.
+
+The column map in `Backend/backend.md` is derived from the source array and its positions were
+checked programmatically — it is an accurate description of **what the code writes**, which is not
+the same as a claim about **what the live sheet expects**. §7.1 is what closes this.
+
+**9.1 Brevo attachment ceiling.** ✅ **Resolved.** `emailService.js` has now been read: the cap is
+`MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024` and attachments are inline base64. Oversized files are
+skipped, not thrown on, and the recipient gets a notice banner. §5.7 is implemented on that basis.
+Not yet exercised against a real oversized PDF — see §9.0.
 
 **9.2 Whether the memory baseline is bounded.** One graph cannot distinguish a genuine leak from
 normal V8 high-water retention. Monitor across 2–3 days before drawing a conclusion.
@@ -479,8 +561,16 @@ every attachment page twice (once for `docsOnlyDoc`, once for `mergedDoc`), and 
 base64-encodes each output. Both scale with page count, but no timing has been measured. §7.6
 produces the first real number.
 
-**9.4 Apps Script payload ceiling.** Current volumes work — the Drive folders are proof. The
-behaviour of a substantially larger PDF is untested, and any failure is currently swallowed (§2.11).
+**9.4 Apps Script payload ceiling.** Current volumes work — the Drive folders are proof, and a
+two-PDF upload was re-confirmed working on 20 Aug 2026. The behaviour of a substantially larger PDF
+is still untested. Failures are no longer *silently* swallowed — they land in Sheet column CI — but
+they still do not fail the job (§2.11, §5.5).
+
+**9.5 Whether the deployed Apps Script matches `App Scripts Code.js`.** The file in this repo
+returns `folderId`/`folderUrl`; the deployed web app, measured on 20 Aug 2026, does not. The repo
+file is the intended source of truth, but nothing enforces that the live deployment matches it —
+there is no version check, and a stale deployment degrades silently to the `OK` fallback rather
+than erroring. After redeploying, confirm CI holds a real URL before assuming they are in sync.
 
 ---
 
@@ -489,7 +579,8 @@ behaviour of a substantially larger PDF is untested, and any failure is currentl
 | # | Action | Owner |
 |---|---|---|
 | 1 | Reconcile Sheet rows against actual submissions for the last 5 days; contact any student whose application was lost to §2.1 | Pulkit |
-| 2 | Send `emailService.js` for review (unblocks §5.7 / §9.1) | Pulkit |
+| 2 | ~~Send `emailService.js` for review~~ ✅ Done — reviewed, §9.1 resolved, §5.7 implemented | — |
+| 2b | **Redeploy the Apps Script as a new version** so Sheet column CI holds a folder URL instead of `OK` (§5.5) | Pulkit |
 | 3 | Confirm Drive uses a Shared Drive — service accounts have no personal quota | — |
 | 4 | Google One renewal — due 19 Aug 2026 | Client |
 | 5 | Decide whether Drive upload stays non-critical (recommended: yes, with the Sheet column from §5.5) | Pulkit |
