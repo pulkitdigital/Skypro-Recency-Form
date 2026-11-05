@@ -234,6 +234,35 @@ today (one multipart request); more reachable once uploads are independent and c
 
 `STORAGE_EXPIRY = 2 * 60 * 60 * 1000`. A student who takes two hours loses the form on refresh.
 
+### 2.18 🔴 A Brevo failure destroys the application — CONFIRMED IN PRODUCTION · ✅ SHIPPED (§5.9)
+
+**Incident, 4 Nov 2026, student "Astral Leslie Pereira", 17 documents.** Docs-Only 16.01MB,
+merged Conversion 16.61MB. Both emails returned `Request failed with status code 400` on all nine
+attempts (3 email attempts × 3 job attempts). The application was lost outright: no Sheet row, no
+Drive upload, every uploaded file and generated PDF deleted, and the student's resubmit two
+minutes later got **HTTP 410 for all 20 fields**.
+
+Four separate defects had to line up, and all four were in the code as shipped:
+
+1. **The size guard measured the wrong quantity.** `MAX_ATTACHMENT_SIZE` compared each file's
+   **raw** size against 20MB, one line above `.toString("base64")` (+33%), and no per-email total
+   was ever computed. 16.61MB → ~22.1MB > Brevo's 20MB. (§9.1, §5.7)
+2. **Email was step 2 of `processJob` and critical.** Drive (step 3) and the Sheet (step 4) were
+   downstream of it, so the least important consumer of the data gated both durable sinks.
+3. **`sendWithRetry` retried a deterministic 400,** and both emails went out under one
+   `Promise.all`, so either rejection rejected the whole job.
+4. **The permanent-failure handler deleted the student's uploads** with the application persisted
+   nowhere — the direct cause of the 410.
+
+`err.response.data` was never logged, so Brevo's actual reason was discarded on all nine
+attempts. That is why this took two days to diagnose.
+
+**The failure path is not specific to this student.** The threshold is ~14.2MB of merged PDF —
+roughly 8–9 documents at the 2MB cap. Below it everything works; above it the application is lost
+outright. There is no partial-success regime. **A successful job is the only thing that writes a
+Sheet row, so the Sheet is the ledger of survivors:** any student who submitted and has no row
+was lost, and their files are already gone. See §10 action 1.
+
 ---
 
 ## 3. Architecture
@@ -390,7 +419,7 @@ without a second write path:
 |---|---|---|
 | CI | Drive Upload | folder URL · `OK` · `Failed: <reason>` · `<folder URL> (Documents.pdf upload failed: …)` |
 | CJ | Documents Skipped | `skippedFiles` from `pdfGenerator`, comma-joined |
-| CK | Email Attachments | attachments dropped by the 20MB guard (§5.7) |
+| CK | Email Attachments | the whole **email outcome** (§5.9) — `OK`, `Admin: Sent in 2 parts`, `Admin: FAILED: 400 {…}`, `Skipped: <file> (<size>)` |
 
 `App Scripts Code.js` and `driveService.js` now return `folderId`/`folderUrl`, so CI holds a
 clickable link to the student's folder — which contains both `Conversion.pdf` and `Documents.pdf` —
@@ -411,23 +440,82 @@ not built. A job lost to a restart resolves as `unknown`, which the frontend rep
 
 Hoist the three generated paths so the permanent-failure handler can delete them (§2.4).
 
-### 5.7 Email attachment size guard · ✅ SHIPPED
+### 5.7 Email attachment size guard · ✅ SHIPPED — ⚠️ SUPERSEDED by §5.9
 
-`emailService.js` has now been reviewed, which resolves §9.1. The ceiling is
-`MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024` (20MB, Brevo's limit), and attachments are inline base64.
+The guard described here was **wrong**, and on 4 Nov 2026 it cost a student their application.
+Kept for the record; §5.9 is what is now in the code.
 
-`buildAttachment()` returns `null` rather than throwing when a file is missing or oversized, so an
-oversized PDF no longer sinks the job. The drop is surfaced three ways: pushed onto
-`skippedAttachments`, returned to `queueService` for Sheet column CK, and injected into the
-affected email as a red notice banner telling the recipient which file was omitted and to contact
-support for a copy.
-
-A Drive link is **not** substituted for the attachment — the recipient is told to contact support
-instead. Worth revisiting now that CI carries a real folder URL.
+`MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024` compared each file's **raw** size against Brevo's 20MB
+ceiling — but attachments are inline base64 (+33%) and the ceiling is **per email including the
+body**, not per file. The constant was right and the quantity it measured was wrong. See §9.1.
 
 ### 5.8 Backend `c172FlightReview` condition
 
 Compare against the literal string the frontend sends, or normalise both to a shared constant (§2.8).
+
+### 5.9 Email can no longer lose an application · ✅ SHIPPED, tested locally
+
+Replaces §5.7. Fixes the 4 Nov 2026 incident (§2.14). Two independent defects, fixed separately —
+the ordering defect is what actually lost applications; the size guard only decided whether admin
+got documents by email.
+
+**1. Step order and criticality (`queueService.js`)**
+
+`processJob` is now **PDF → Drive → email → Sheet → cleanup**. Email was step 2 *and* critical, so
+a Brevo 400 rejected the job before either durable sink ran. It is now non-critical and
+`sendAdminEmail` never throws; the outcome lands in Sheet column CK. Drive goes first so the
+application is persisted before anything that can fail is attempted.
+
+**2. Uploads are no longer deleted when nothing was persisted**
+
+The permanent-failure handler deleted every uploaded file unconditionally — which is why the
+student's resubmit two minutes later got HTTP 410 for all 20 fields. Uploads are now kept unless
+`jobData.persisted` is true (Drive or the Sheet accepted the application); the hourly 6-hour
+orphan sweep reclaims them, so this cannot leak disk.
+
+**3. Two real size bounds (`emailService.js`)**
+
+| Bound | Value | Why |
+|---|---|---|
+| `ATTACHMENT_MAX_RAW` | 3.5MB, `BREVO_ATTACHMENT_MAX_RAW` | Brevo documents ~4MB per attachment; advisory or enforced is unverified (§9.1), so 3.5MB is safe either way |
+| `PER_EMAIL_ENCODED_BUDGET` | 19MB − 256KB body margin | the real ceiling: Σ `ceil(raw/3)*4` per email |
+
+`packIntoEmails()` bin-packs attachments across as many emails as needed — nothing is dropped for
+being collectively too large. `pdfGenerator.buildDocsParts()` emits the documents as
+size-bounded `Docs-Part-N.pdf` files, verified against their real on-disk size and re-split one
+document per part on overshoot. `docsPdfPath` is unchanged and still what goes to Drive.
+
+**4. No retry on 4xx except 429 (`emailService.js` + `queueService.js`)**
+
+`err.response.status` and `JSON.stringify(err.response.data)` are logged on **every** failure.
+A 4xx other than 429 is flagged `nonRetryable` and thrown on the first attempt; `processQueue`
+honours the flag and skips the remaining job attempts. The old path made nine identical doomed
+calls per email.
+
+**5. Step idempotency**
+
+`jobData.steps` records `driveMergedDone`, `driveDocsDone`, `adminEmailDone`, `studentEmailDone`,
+`sheetDone` and survives between attempts, so a Sheet failure on attempt 1 never re-sends an
+email or re-uploads to Drive on attempt 2. `jobData.emailStatus` likewise preserves a real
+`Sent in 2 parts` earned on attempt 1 into the row written on attempt 2.
+
+**6. Brevo quota visibility**
+
+`brevoAttempts` / `brevoSent` are returned per send and logged cumulatively per job.
+
+> **Sheet header: no change.** CK is reused rather than a new CL being added, so the row stays
+> **89 values (A→CK)** and the live header row needs no manual edit. CK's *meaning* widens from
+> "attachments dropped" to the full email outcome.
+
+**Local test pass (T1–T7b, all green).** 17 × ~1MB PDFs → 17.61MB merged → 6 bounded parts → 2
+admin + 2 student emails, largest 16.80MB encoded, every document attached; mocked 400 → exactly
+one call per email, body logged, job still `completed`, row still written; forced email failure →
+Drive upload and Sheet row still happen; nothing persisted → uploads survive; single document →
+byte-identical to the old behaviour; `attachment` never `[]`; Sheet failure on attempt 1 → each
+email sent exactly once.
+
+Still **unexercised against real credentials** — §9.0 stands for the live Brevo, Sheets and Apps
+Script legs.
 
 ---
 
@@ -548,10 +636,25 @@ The column map in `Backend/backend.md` is derived from the source array and its 
 checked programmatically — it is an accurate description of **what the code writes**, which is not
 the same as a claim about **what the live sheet expects**. §7.1 is what closes this.
 
-**9.1 Brevo attachment ceiling.** ✅ **Resolved.** `emailService.js` has now been read: the cap is
-`MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024` and attachments are inline base64. Oversized files are
-skipped, not thrown on, and the recipient gets a notice banner. §5.7 is implemented on that basis.
-Not yet exercised against a real oversized PDF — see §9.0.
+**9.1 Brevo attachment ceiling.** ✅ **Resolved — and the first answer was wrong.**
+
+The earlier entry marked this resolved on the strength of having *read* `MAX_ATTACHMENT_SIZE`.
+That recorded the right number against the wrong quantity, and the gap §9.0 named — "the 20MB
+guard firing on a real oversized PDF" — was exactly the untested case that failed in production.
+
+**Confirmed on 4 Nov 2026 by a live incident.** Brevo's transactional limit is 20MB per email
+*including attachments and email content*; attachments are inline base64, so a 16.61MB PDF
+arrives as ~22.1MB. The old guard measured `buf.length` **before** the `.toString("base64")` on
+the next line, and computed no total for either email. A 16.01MB docs PDF passed a 20MB test and
+was rejected with HTTP 400 on all nine attempts.
+
+Brevo's documentation separately states each attachment "should be less than 4MB". Whether that
+is advisory or enforced is **still unverified** — it is why `ATTACHMENT_MAX_RAW` defaults to
+3.5MB (safe under either reading) and is tunable via `BREVO_ATTACHMENT_MAX_RAW` without a
+redeploy. `err.response.data` is now logged on every failure, so the next real heavy submission
+settles it.
+
+Exercised locally against ~17.6MB of merged PDF and a mocked 400 — see §5.9.
 
 **9.2 Whether the memory baseline is bounded.** One graph cannot distinguish a genuine leak from
 normal V8 high-water retention. Monitor across 2–3 days before drawing a conclusion.
@@ -566,6 +669,15 @@ two-PDF upload was re-confirmed working on 20 Aug 2026. The behaviour of a subst
 is still untested. Failures are no longer *silently* swallowed — they land in Sheet column CI — but
 they still do not fail the job (§2.11, §5.5).
 
+**9.6 The persistent disk is not in use.** `server.js` resolves
+`process.env.UPLOAD_DIR || path.join(__dirname, "uploads")` and prints the result at boot. The
+4 Nov 2026 logs show `/opt/render/project/src/Backend/uploads` — the fallback branch, verbatim —
+so `UPLOAD_DIR` is unset on Render and the §4.1 disk is either unmounted or mounted and ignored.
+`pdfGenerator` resolves the same expression independently, so both land on ephemeral storage.
+**This is a Render environment change, not a code change**; verify via the boot log, which must
+read `/var/data/uploads`. Also note there is **no cap on total submission size** — only 2MB per
+file — so 17 uploads is a permitted 34MB.
+
 **9.5 Whether the deployed Apps Script matches `App Scripts Code.js`.** The file in this repo
 returns `folderId`/`folderUrl`; the deployed web app, measured on 20 Aug 2026, does not. The repo
 file is the intended source of truth, but nothing enforces that the live deployment matches it —
@@ -578,7 +690,8 @@ than erroring. After redeploying, confirm CI holds a real URL before assuming th
 
 | # | Action | Owner |
 |---|---|---|
-| 1 | Reconcile Sheet rows against actual submissions for the last 5 days; contact any student whose application was lost to §2.1 | Pulkit |
+| 1 | 🔴 **URGENT** — reconcile Sheet rows against actual submissions; every student with no row was lost (§2.1, §2.18) and their uploads are already deleted. Contact them to resubmit | Pulkit |
+| 1b | 🔴 **Set `UPLOAD_DIR=/var/data/uploads` in the Render env** — the boot log shows `/opt/render/project/src/Backend/uploads`, the fallback, so the §4.1 persistent disk is not in use and every upload dies on each deploy. Config only, no code change (§9.6) | Pulkit |
 | 2 | ~~Send `emailService.js` for review~~ ✅ Done — reviewed, §9.1 resolved, §5.7 implemented | — |
 | 2b | **Redeploy the Apps Script as a new version** so Sheet column CI holds a folder URL instead of `OK` (§5.5) | Pulkit |
 | 3 | Confirm Drive uses a Shared Drive — service accounts have no personal quota | — |

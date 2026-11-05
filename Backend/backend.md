@@ -9,7 +9,7 @@ Express API that accepts the Conversion & Recency form submission, generates PDF
 | `server.js` | Express app, CORS, Multer upload config, reCAPTCHA verification, the three submission routes, `/api/queue-status`, `/api/job-status/:jobId`, `/health`, the orphan-upload sweep, and the Multer error handler |
 | `services/queueService.js` | In-memory FIFO job queue with retry/backoff; the terminal job registry; orchestrates PDF → email → Drive → Sheets per job; builds the Google Sheet row |
 | `services/pdfGenerator.js` | Renders the form-data PDF with PDFKit, then uses pdf-lib to append uploaded documents/images into a docs-only PDF and a merged PDF; reports documents it could not attach |
-| `services/emailService.js` | Sends the admin and student emails via the Brevo Transactional Email API, with a 20 MB per-attachment guard |
+| `services/emailService.js` | Sends the admin and student emails via the Brevo Transactional Email API, bounded per attachment **and** per email by total base64 size, splitting across several emails when needed |
 | `services/googleService.js` | Appends a row to the Google Sheet via the Sheets API v4 (service-account auth) |
 | `services/driveService.js` | Uploads a finished PDF to Google Drive by POSTing base64 content to an external Google Apps Script web app (`App Scripts Code.js` at the repo root) |
 
@@ -279,7 +279,8 @@ This list is diffed against the uploaded field names; anything missing produces 
 - **Storage**: plain in-memory array `jobQueue`, no external broker — state is lost on process restart.
 - **`MAX_QUEUE_SIZE = 50`** — `addJob` throws synchronously when full, surfacing as the `500` path.
 - **Processing**: a single `processQueue()` loop guarded by `isProcessing`, triggered via `setImmediate` the first time a job arrives while idle.
-- **Retry**: up to **3 attempts**. On failure `wait = Math.min(attempts * 5000, 30000)` ms, the job moves to the back of the queue, and **the whole processor blocks on `await delay(wait)`** — no other job progresses during a backoff window.
+- **Retry**: up to **3 attempts**. On failure `wait = Math.min(attempts * 5000, 30000)` ms, the job moves to the back of the queue, and **the whole processor blocks on `await delay(wait)`** - no other job progresses during a backoff window. An error flagged `err.nonRetryable` (a deterministic Brevo 4xx) skips the remaining attempts entirely.
+- **Step idempotency**: `jobData.steps` (`driveMergedDone`, `driveDocsDone`, `adminEmailDone`, `studentEmailDone`, `sheetDone`) records each completed step and survives between attempts, so a Sheet failure on attempt 1 never re-sends an email or re-uploads to Drive on attempt 2. A step is marked done **only on success**, so a step that failed is still retried. `jobData.outcomes` and `jobData.emailStatus` accumulate the same way, so a Drive URL or a `Sent in 2 parts` status earned on attempt 1 still reaches the row written on attempt 2.
 
 ### Terminal job registry
 
@@ -301,13 +302,45 @@ looks like (PLAN.md §2.1/§2.2).
 A sweep every 5 minutes drops entries older than 30 minutes, so the map cannot grow unbounded.
 After that window a job resolves as `unknown`, which the frontend treats as an error.
 
+### `processJob` step order
+
+| # | Step | Critical? |
+|---|---|---|
+| 1 | Generate the PDFs | **Yes** — throws |
+| 2 | Upload to Google Drive | No — but the **first durable copy** |
+| 3 | Send the emails | **No** — cannot fail the job |
+| 4 | Append the Sheet row | **Yes** — throws, and carries every outcome |
+| 5 | Cleanup | only after full success |
+
+> **This order is the fix for the 4 Nov 2026 incident.** Email used to be step 2 *and* critical, so
+> a Brevo 400 rejected the job before Drive or the Sheet had ever run — the least important
+> consumer of the data gated both durable sinks — and the permanent-failure handler then deleted
+> the student's uploads. Drive now runs first and email cannot throw; its outcome is recorded in
+> Sheet column CK instead of failing the job.
+
+Steps 2 and 3 are idempotent across retries (see **Step idempotency** above), so the Sheet being
+the only remaining critical step after the PDFs cannot cause a duplicate email or Drive upload.
+
+Email is deliberately placed *after* Drive rather than after the Sheet: the Sheet is a single
+`append` with no row-update path, so one write has to carry the email outcome. Nothing between
+step 3 and step 4 can throw, which is what makes the row unconditional. The residual risk is a
+process kill between them — the row is lost, but Drive still holds the PDFs.
+
 ### Cleanup semantics
 
 `jobData.generatedPdfPaths = { formPdfPath, docsPdfPath, mergedPdfPath }` is hoisted onto the job
 object as soon as the PDFs exist, so it outlives the local scope of `processJob`.
 
-- **Success**: all three generated PDFs *and* every uploaded temp file are deleted.
-- **Permanent failure**: the uploaded files **and** `generatedPdfPaths` are both deleted.
+`generatedPdfPaths` is a **flat array** (the doc parts vary in number), holding the form-only,
+docs-only and merged PDFs plus every `Docs-Part-N.pdf`.
+
+- **Success**: every generated PDF *and* every uploaded temp file are deleted.
+- **Permanent failure**: `generatedPdfPaths` is always deleted. The student's **uploaded files are
+  kept unless `jobData.persisted` is true** (Drive or the Sheet accepted the application).
+  Deleting them unconditionally is what turned a Brevo 400 into a lost application on
+  4 Nov 2026 - the resubmit two minutes later got HTTP 410 for all 20 fields because every
+  `fileId` had just been unlinked. The hourly 6-hour orphan sweep in `server.js` reclaims them
+  instead, so this cannot leak disk.
 - **Before a retry**: `processJob` deletes the *previous* attempt's PDFs first. Each attempt
   generates a fresh set (a new `Date.now()` in the filename), so without this only the last
   attempt's PDFs would ever be known to the failure handler and every earlier attempt would leak.
@@ -321,7 +354,7 @@ stops being visible only in the logs:
 |---|---|---|
 | `driveStatus` | CI | Drive upload result — folder URL, `OK`, or `Failed: <reason>` |
 | `skippedFiles` | CJ | `pdfResult.skippedFiles` — documents that could not be merged into the PDF |
-| `emailAttachmentStatus` | CK | `emailResult.skippedAttachments` — attachments dropped for exceeding 20 MB |
+| `emailAttachmentStatus` | CK | The whole **email outcome** - `OK`, `Admin: Sent in 2 parts`, `Admin: FAILED: 400 {...}`, `Skipped: <file> (<size>)`, joined by a pipe |
 
 ## `pdfGenerator.js` — PDF Pipeline
 
@@ -366,34 +399,85 @@ whenever the next block wouldn't fit above `MAX_Y`.
 
 ## `emailService.js`
 
-- Single exported function `sendAdminEmail({ formData, pdfPath, uploadedFiles })` — despite the name it sends **both** the admin and the student email.
+- Single exported function
+  `sendAdminEmail({ formData, pdfPath, uploadedFiles, driveFolderUrl, sendAdmin, sendStudent })`
+  - despite the name it sends **both** the admin and the student email.
 - Singleton Brevo `TransactionalEmailsApi` client, verified once per process via `verifyConnection()`.
-- **Sending**: both emails go out under `Promise.all`, each wrapped in `sendWithRetry` — up to 3 attempts, backoff `attempt * 3000` ms. If either ultimately fails, the function throws and the job fails/retries.
-- **Subjects**: admin — `New Conversion & Recency Application – <fullName>`; student — `Conversion & Recency Application Received – SkyPro Aviation`.
-- **Returns** `{ skippedAttachments }` so the caller can record drops on the Sheet.
+- **Sending**: admin **first**, then student, each caught independently. **This function never
+  throws.** It returns per-recipient outcomes and the job continues regardless. It used to be one
+  `Promise.all` whose rejection failed the whole job - see PLAN.md 2.14.
+- **Subjects**: admin - `New Conversion & Recency Application - <fullName>`; student -
+  `Conversion & Recency Application Received - SkyPro Aviation`. A multi-part set appends
+  `(Part n of m)`.
+- **Returns**
+  `{ adminStatus, studentStatus, adminParts, studentParts, adminSent, studentSent, adminSkipped, studentSkipped, skippedAttachments, brevoAttempts, brevoSent, errors }`.
+- `sendAdmin` / `sendStudent` are the idempotency switches: `queueService` passes `false` for a
+  recipient a previous attempt already delivered, and the outcome reports it via `*Skipped`.
+- `brevoAttempts` / `brevoSent` make per-job quota usage visible in the logs rather than inferred.
 
 ### Attachment size guard
 
+Brevo's transactional ceiling is **20MB per email including the HTML body**, and attachments
+travel as inline base64 (**+33%**). Two independent bounds are enforced:
+
 ```js
-const MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024; // 20MB — Brevo's ceiling
+const PER_EMAIL_ENCODED_BUDGET = 19 * 1024 * 1024;   // sum of base64 bytes per email
+const BODY_MARGIN_BYTES        = 256 * 1024;         // reserve for htmlContent
+const ATTACHMENT_MAX_RAW =                           // per attachment
+  Number(process.env.BREVO_ATTACHMENT_MAX_RAW) || 3.5 * 1024 * 1024;
+const MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024;        // hard backstop only
+const encodedSize = (n) => Math.ceil(n / 3) * 4;     // exact base64 length
 ```
 
-`buildAttachment(filePath, fileName)` returns `null` rather than throwing when a file is missing
-**or** over the cap. An oversize file is pushed onto `skippedAttachments` as `{ name, size }` and
-logged.
+> **The bug this replaced.** The old guard compared each file's **raw** size against 20MB - the
+> wrong unit (the `.toString("base64")` was on the very next line) and the wrong scope (per file,
+> not per email). A 16.01MB docs PDF passed it and reached Brevo as ~21.3MB, so HTTP 400. No
+> total was computed anywhere. See PLAN.md 9.1.
 
-Attachments are assigned as: admin gets the form-only PDF and (if uploads existed) the docs-only
-PDF; the student gets the merged PDF. `skippedAttachments` is reset per send and partitioned by
-recording its length before the student's attachment is built — anything dropped before that
-index belongs to the admin email, anything after to the student's.
+`packIntoEmails(attachments)` is the total guard: a greedy bin-pack into groups where
+`sum(ceil(raw/3)*4) + BODY_MARGIN_BYTES <= PER_EMAIL_ENCODED_BUDGET`. Input order is preserved,
+so the form PDF leads the first email. Nothing is dropped for being collectively too large - it
+goes in the next email.
 
-**The recipient is told.** `oversizeNotice(skipped)` injects a red-bordered banner into whichever
-email lost an attachment:
+`ATTACHMENT_MAX_RAW` is 3.5MB because Brevo's own docs say each attachment "should be less than
+4MB"; whether that is advisory or enforced is undocumented, so 3.5MB is safe either way.
+`pdfGenerator` reads the **same** env var to bound the doc parts it emits.
 
-> ⚠️ **Attachment could not be included** — **&lt;file&gt;** (&lt;size&gt;). The file exceeded the 20MB email attachment limit and could not be sent. Please contact support to obtain a copy.
+`buildAttachment(filePath, fileName)` returns `null` rather than throwing when a file is missing,
+and `{ name, content, raw }` otherwise - `raw` is what the packer measures.
 
-An email with no notice is an email with all its attachments. The same list also reaches Sheet
-column **CK**.
+**Attachment assignment**
+
+| Recipient | Attachments |
+|---|---|
+| Admin | form-only PDF + every `docsParts` entry (or the single docs-only PDF from a pre-parts caller) |
+| Student | the merged PDF when it fits one email; otherwise the same form + parts split |
+
+`email.attachment` is assigned **only when the group is non-empty** - Brevo rejects an empty
+array, which was a latent 400 whenever every attachment was missing.
+
+**The recipient is told.** `oversizeNotice(skipped)` injects a red banner into whichever email
+lost an attachment, and `partNotice(part, total, group)` heads every email of a multi-part set
+with what it contains and what else is coming. Both link the Drive folder when `driveFolderUrl`
+is available. The same list reaches Sheet column **CK**.
+
+### Retry classification
+
+`err.response.data` - Brevo's actual explanation - is logged on **every** failure, alongside
+`err.response.status`. The SDK is axios-based, so `err.message` is only the generic
+`Request failed with status code 400`; discarding the body is why the 4 Nov 2026 incident could
+not be diagnosed from the logs.
+
+| Status | Behaviour |
+|---|---|
+| no response (network) | retry, backoff `attempt * 3000` ms |
+| `429` | retry, honouring `Retry-After` (capped at 60s) |
+| `5xx` | retry |
+| any other `4xx` | **`nonRetryable`, thrown on the first attempt** |
+
+Retrying a deterministic 400 produced **nine** identical doomed calls per email (3 email attempts
+x 3 job attempts). `queueService` also honours `err.nonRetryable` to skip the remaining job
+attempts.
 
 ## `driveService.js` — Apps Script Bridge
 
@@ -521,7 +605,7 @@ comment in the source, and all 89 labels have been checked against their true po
 | **CH** | **`additionalRemarks`** |
 | CI | **Drive Upload** — folder URL / `OK` / `Failed: <reason>` |
 | CJ | **Documents Skipped** — `skippedFiles`, comma-joined |
-| CK | **Email Attachments** — `emailAttachmentStatus` |
+| CK | **Email Attachments** - `emailAttachmentStatus` (now the full email outcome, not just drops) |
 
 "attached?" columns render `Attached` / `Not Attached`.
 

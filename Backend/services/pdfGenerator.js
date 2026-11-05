@@ -2053,6 +2053,12 @@ async function generatePDF(formData, uploadedFiles = []) {
           // drop is recorded rather than lost to the logs.
           const skippedFiles = new Set();
 
+          // Ordered list of the image files that actually produced a page in
+          // the images temp PDF. buildDocsParts needs the page→source-file
+          // mapping so it can group pages by their source bytes instead of
+          // re-saving a growing document to probe its size.
+          const imagePageOrder = [];
+
           /* ── HELPER: build images-only temp PDF ── */
           async function buildImagesTempPdf() {
             if (imageFiles.length === 0) return null;
@@ -2070,7 +2076,8 @@ async function generatePDF(formData, uploadedFiles = []) {
                   return;
                 }
                 try {
-                  imgDoc.addPage({ size: "A4", margin: 0 });
+                  // openImage BEFORE addPage: a corrupt image used to leave a
+                  // blank page behind, which also broke the page→file mapping.
                   const img = imgDoc.openImage(file.path);
                   const pW = 595.28, pH = 841.89;
                   const imgAR = img.width / img.height;
@@ -2081,7 +2088,9 @@ async function generatePDF(formData, uploadedFiles = []) {
                   } else {
                     fh = pH; fw = pH * imgAR; fx = (pW - fw) / 2; fy = 0;
                   }
+                  imgDoc.addPage({ size: "A4", margin: 0 });
                   imgDoc.image(file.path, fx, fy, { width: fw, height: fh });
+                  imagePageOrder.push(file);
                 } catch (e) {
                   console.error(`Error adding image ${file.originalname}:`, e);
                   skippedFiles.add(file.fieldname);
@@ -2120,7 +2129,172 @@ async function generatePDF(formData, uploadedFiles = []) {
             }
           }
 
+          /* ── HELPER: size-bounded document parts ────────────────────────
+             Brevo caps each attachment (≈4MB per its docs) and each email
+             (20MB including the body, attachments base64-encoded at +33%).
+             The single Docs-Only PDF blows through both as soon as a student
+             uploads ~8 documents, and on 4 Nov 2026 that cost an entire
+             application.
+
+             So the documents are ALSO emitted as parts whose raw size is
+             bounded by BREVO_ATTACHMENT_MAX_RAW. Each part is a standalone
+             PDF; together they hold exactly the same pages as docsPdfPath,
+             which is left untouched for the Drive upload.
+
+             Grouping uses each source document's own byte size — no
+             save-and-probe loop — then VERIFIES every written part, because
+             pdf-lib output is not the sum of its inputs. A group that
+             overshoots is rewritten one source unit per part.
+          ──────────────────────────────────────────────────────────────── */
+          const DOCS_PART_MAX_RAW =
+            Number(process.env.BREVO_ATTACHMENT_MAX_RAW) || 3.5 * 1024 * 1024;
+
+          async function buildDocsParts(imagesTempPath) {
+            const sizeOf = (p) => {
+              try {
+                return fs.existsSync(p) ? fs.statSync(p).size : 0;
+              } catch (_) {
+                return 0;
+              }
+            };
+
+            /* Source units, in the same order as the docs-only PDF: each
+               image page first (one unit per image), then each uploaded
+               PDF. One unit is never larger than one upload, so the 2MB
+               upload cap already keeps every unit under the part ceiling. */
+            const units = [];
+            let imagesDoc = null;
+
+            if (imagesTempPath && fs.existsSync(imagesTempPath) && imagePageOrder.length > 0) {
+              imagesDoc = await PDFLib.load(fs.readFileSync(imagesTempPath));
+              imagePageOrder.forEach((file, idx) => {
+                units.push({
+                  kind: "imagePage",
+                  pageIndex: idx,
+                  size: file.size || sizeOf(file.path) || 0,
+                  fieldname: file.fieldname,
+                  label: file.originalname || file.fieldname,
+                });
+              });
+            }
+
+            for (const pdfFile of pdfFiles) {
+              if (!fs.existsSync(pdfFile.path)) {
+                skippedFiles.add(pdfFile.fieldname);
+                continue;
+              }
+              units.push({
+                kind: "pdf",
+                path: pdfFile.path,
+                size: pdfFile.size || sizeOf(pdfFile.path) || 0,
+                fieldname: pdfFile.fieldname,
+                label: pdfFile.originalname || pdfFile.fieldname,
+              });
+            }
+
+            if (units.length === 0) return [];
+
+            /* Group by estimated source bytes. */
+            const groups = [];
+            let current = [];
+            let currentSize = 0;
+            for (const u of units) {
+              if (current.length > 0 && currentSize + u.size > DOCS_PART_MAX_RAW) {
+                groups.push(current);
+                current = [];
+                currentSize = 0;
+              }
+              current.push(u);
+              currentSize += u.size;
+            }
+            if (current.length > 0) groups.push(current);
+
+            /* Write one PDF per group. */
+            const parts = [];
+            let partNo = 0;
+
+            const writePart = async (unitsForPart) => {
+              const doc = await PDFLib.create();
+
+              for (const u of unitsForPart) {
+                try {
+                  if (u.kind === "imagePage") {
+                    const [page] = await doc.copyPages(imagesDoc, [u.pageIndex]);
+                    doc.addPage(page);
+                  } else {
+                    const src = await PDFLib.load(fs.readFileSync(u.path));
+                    const pages = await doc.copyPages(src, src.getPageIndices());
+                    pages.forEach((p) => doc.addPage(p));
+                  }
+                } catch (e) {
+                  console.error(`⚠️ Part append failed (${u.label}):`, e.message);
+                  skippedFiles.add(u.fieldname);
+                }
+              }
+
+              if (doc.getPageCount() === 0) return null;
+
+              partNo += 1;
+              const partPath = path.join(
+                uploadDir,
+                `${safeName}-${timestamp}-Docs-Part-${partNo}.pdf`
+              );
+              const bytes = await doc.save();
+              fs.writeFileSync(partPath, bytes);
+              return {
+                path: partPath,
+                size: bytes.length,
+                pages: doc.getPageCount(),
+              };
+            };
+
+            for (const group of groups) {
+              const part = await writePart(group);
+              if (!part) continue;
+
+              if (part.size <= DOCS_PART_MAX_RAW || group.length === 1) {
+                // Within budget, or already as fine-grained as it can get.
+                // A single unit over the ceiling still gets sent — the
+                // per-email guard in emailService remains the hard bound.
+                if (part.size > DOCS_PART_MAX_RAW) {
+                  console.warn(
+                    `⚠️  Docs part ${partNo} is ${(part.size / 1024 / 1024).toFixed(2)}MB, ` +
+                      `over the ${(DOCS_PART_MAX_RAW / 1024 / 1024).toFixed(2)}MB target ` +
+                      `(single document — cannot be split further)`
+                  );
+                }
+                parts.push(part);
+                continue;
+              }
+
+              // Overshot. Discard it and rewrite one unit per part.
+              console.warn(
+                `⚠️  Docs part ${partNo} came out at ${(part.size / 1024 / 1024).toFixed(2)}MB ` +
+                  `(> ${(DOCS_PART_MAX_RAW / 1024 / 1024).toFixed(2)}MB) — re-splitting into ${group.length} parts`
+              );
+              try {
+                fs.unlinkSync(part.path);
+              } catch (_) {}
+              partNo -= 1;
+
+              for (const unit of group) {
+                const single = await writePart([unit]);
+                if (single) parts.push(single);
+              }
+            }
+
+            const totalRaw = parts.reduce((s, p) => s + p.size, 0);
+            console.log(
+              `✅ Docs parts: ${parts.length} × ≤${(DOCS_PART_MAX_RAW / 1024 / 1024).toFixed(2)}MB ` +
+                `(${(totalRaw / 1024 / 1024).toFixed(2)}MB total, ` +
+                `${parts.reduce((s, p) => s + p.pages, 0)} page(s))`
+            );
+
+            return parts;
+          }
+
           let finalDocsPdfPath = null;
+          let docsParts = [];
 
           if (hasExtras) {
             // Build images temp PDF once — shared between docsOnly and merged
@@ -2139,6 +2313,12 @@ async function generatePDF(formData, uploadedFiles = []) {
                 `✅ Docs-only PDF: ${docsOnlyDoc.getPageCount()} page(s) → ${docsPdfPath}`
               );
             }
+
+            /* ── 1b. docsParts — size-bounded slices of the same documents,
+                   for the email attachments. docsPdfPath above is unchanged
+                   and still what goes to Drive. ── */
+            console.log("📎 Building size-bounded document parts for email...");
+            docsParts = await buildDocsParts(imagesTempPath);
 
             /* ── 2. mergedPdfPath — form + documents → student attachment ── */
             console.log("📎 Building merged PDF for student...");
@@ -2168,11 +2348,12 @@ async function generatePDF(formData, uploadedFiles = []) {
             );
           }
 
-          // ✅ Return all three paths
+          // ✅ Return all paths
           resolve({
             formPdfPath,                  // admin attachment 1: form only
-            docsPdfPath: finalDocsPdfPath, // admin attachment 2: docs only (null if none)
+            docsPdfPath: finalDocsPdfPath, // full docs PDF → Drive (null if none)
             mergedPdfPath,                 // student attachment: form + docs
+            docsParts,                     // size-bounded docs for email attachments
             skippedFiles: Array.from(skippedFiles), // fieldnames dropped from the merge
           });
 
